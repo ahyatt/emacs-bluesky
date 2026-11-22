@@ -59,28 +59,33 @@ afterwards."
           (ignore-errors (delete-process created)))
         (setq futur--proc-bug80468 old-proc)))))
 
-(ert-deftest bluesky-futur-fix-test-wakeup-process-has-reader ()
-  "After installation the wakeup process should be a `cat' subprocess,
-which drains the wakeup PTY input so sends can never block."
+(ert-deftest bluesky-futur-fix-test-wakeup-process-is-pipe ()
+  "After installation the wakeup process should be a pipe process.
+`make-pipe-process' gives Emacs both ends of an OS pipe, so wakeup
+sends become readable process output that Emacs itself drains, and
+no external program (like `cat', which is missing on stock MS
+Windows) is needed."
   (bluesky-futur-fix-test--force-timer-path
    (lambda ()
      (bluesky-futur-fix--install)
-     (should (member "cat" (process-command futur--proc-bug80468))))))
+     (should (eq (process-type futur--proc-bug80468) 'pipe))
+     (should (null (process-command futur--proc-bug80468))))))
 
 (ert-deftest bluesky-futur-fix-test-timer-path-survives-stress ()
   "On the timer path, repeated dispatches should not freeze Emacs.
 
 Stock Futur 2.1 stalls at roughly the 1,023rd `futur--funcall' because
-wakeup sends exhaust the dummy PTY input.  With the fix, the sends
-drain into `cat'.  A regression hangs this test rather than failing
-it, which is an acceptable regression signal."
+wakeup sends exhaust the dummy PTY input.  With the fix, the wakeup
+process is a pipe process whose sends Emacs itself drains.  A
+regression hangs this test rather than failing it, which is an
+acceptable regression signal."
   (bluesky-futur-fix-test--force-timer-path
    (lambda ()
      (bluesky-futur-fix--install)
-     (should (member "cat" (process-command futur--proc-bug80468)))
+     (should (eq (process-type futur--proc-bug80468) 'pipe))
      (dotimes (_i 2000)
        (futur--funcall #'ignore))
-     (should (member "cat" (process-command futur--proc-bug80468))))))
+     (should (eq (process-type futur--proc-bug80468) 'pipe)))))
 
 (ert-deftest bluesky-futur-fix-test-no-op-when-no-live-process ()
   "`bluesky-futur-fix--install' should not signal when there is no

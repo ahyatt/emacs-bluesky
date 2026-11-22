@@ -48,8 +48,9 @@ dummy wakeup process to work around Emacs bug#80468.  That process has
 no reader, so after roughly a thousand dispatches its input buffer
 fills, the write blocks, and reentrant dispatches freeze Emacs.  Load
 this package's =bluesky-futur-fix.el= after =futur= or =bluesky= to
-replace the dummy process with a =cat= subprocess whose input is
-always drained:
+replace the dummy process with a pipe process Emacs holds both ends
+of, so wakeup writes become readable output Emacs itself drains, with
+no external program needed:
 
 #+begin_src emacs-lisp
 (require 'bluesky-futur-fix)
