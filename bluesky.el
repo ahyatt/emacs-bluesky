@@ -134,8 +134,7 @@ parent posts supplied by the feed entry, when available."
   (define-key map (kbd "R") #'bluesky-toggle-repost)
   (define-key map (kbd "b") #'bluesky-toggle-bookmark)
   (define-key map (kbd "r") #'bluesky-reply)
-  (define-key map (kbd "<TAB>") #'bluesky-toggle-thread-fold)
-  (define-key map (kbd "TAB") #'bluesky-toggle-thread-fold)
+  (define-key map (kbd "-") #'bluesky-toggle-thread-fold)
   (define-key map (kbd "RET") nil))
 
 (defun bluesky--install-navigation-override-map ()
