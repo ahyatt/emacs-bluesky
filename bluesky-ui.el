@@ -600,6 +600,18 @@ HOST is accepted for symmetry with post rendering and future media handling."
       :face 'bluesky-media
       'bluesky video))))
 
+(defun bluesky-ui--record-ref-label (uri)
+  "Return a placeholder label for unhydrated embedded record URI."
+  (cond
+   ((bluesky-model-post-uri-p uri) "[quoted post]")
+   ((and (stringp uri) (string-match-p "/app\\.bsky\\.feed\\.generator/" uri))
+    "[quoted feed]")
+   ((and (stringp uri) (string-match-p "/app\\.bsky\\.graph\\.list/" uri))
+    "[quoted list]")
+   ((and (stringp uri) (string-match-p "/app\\.bsky\\.graph\\.starterpack/" uri))
+    "[quoted starter pack]")
+   (t "[quoted record]")))
+
 (defun bluesky-ui-embedded-record (host record-view depth)
   "Return a VUI node for embedded RECORD-VIEW on HOST."
   (let ((type (plist-get record-view :$type)))
@@ -610,6 +622,10 @@ HOST is accepted for symmetry with post rendering and future media handling."
       (bluesky-ui-quoted-post host
                               (bluesky-model-record-view-as-post record-view)
                               (or depth 0)))
+     ((bluesky-model-record-ref-p record-view)
+      (bluesky-ui--text (bluesky-ui--record-ref-label
+                         (plist-get record-view :uri))
+                        :face 'bluesky-author-attribute))
      ((equal type "app.bsky.embed.record#viewBlocked")
       (bluesky-ui--text "[blocked quoted record]"
                         :face 'bluesky-author-attribute))

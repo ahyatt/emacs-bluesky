@@ -386,6 +386,34 @@
       (should (< (string-match-p "1 reply  |  2 reposts" rendered)
                  (string-match-p "Quoted post" rendered))))))
 
+(ert-deftest bluesky-ui-unhydrated-embed-record-renders-clean-placeholder ()
+  (let* ((raw-record
+          (list :$type "app.bsky.embed.record"
+                :record (list :uri "at://did:plc:x/app.bsky.feed.post/1"
+                              :cid "cid-1")))
+         (raw-record-with-media
+          (list :$type "app.bsky.embed.recordWithMedia"
+                :media (list :$type "app.bsky.embed.images" :images [])
+                :record raw-record))
+         (raw-list
+          (list :$type "app.bsky.embed.record"
+                :record (list :uri "at://did:plc:x/app.bsky.graph.list/1"
+                              :cid "cid-2")))
+         (rendered-record
+          (bluesky-ui-test--render-string
+           (bluesky-ui-embed-record nil raw-record 0)))
+         (rendered-with-media
+          (bluesky-ui-test--render-string
+           (bluesky-ui-embed-record nil raw-record-with-media 0)))
+         (rendered-list
+          (bluesky-ui-test--render-string
+           (bluesky-ui-embed-record nil raw-list 0))))
+    (should (string-match-p "\\[quoted post\\]" rendered-record))
+    (should-not (string-match-p "unsupported quoted record" rendered-record))
+    (should (string-match-p "\\[quoted post\\]" rendered-with-media))
+    (should-not (string-match-p "unsupported quoted record" rendered-with-media))
+    (should (string-match-p "\\[quoted list\\]" rendered-list))))
+
 (provide 'bluesky-ui-test)
 
 ;;; bluesky-ui-test.el ends here

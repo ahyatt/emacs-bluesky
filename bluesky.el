@@ -90,6 +90,9 @@ parent posts supplied by the feed entry, when available."
 (defconst bluesky-thread-buffer-snippet-width 48
   "Maximum width of the snippet in Bluesky thread buffer names.")
 
+(defconst bluesky-max-embed-hydration-rounds 4
+  "Maximum number of `getPosts' rounds used to hydrate nested embeds.")
+
 (defface bluesky-heading
   '((t :inherit bold :height 1.2))
   "Face for Bluesky buffer headings.")
@@ -898,6 +901,15 @@ PRESERVE-POINT non-nil means do not move point to ITEM-ID."
         (setq targets (append (bluesky--embed-open-targets media) targets))))
     (nreverse targets)))
 
+(defun bluesky--unhydrated-quoted-post-uri (embed)
+  "Return an unhydrated quoted post AT URI from EMBED, if present."
+  (when embed
+    (let ((record (bluesky-model-embedded-record-unwrap
+                   (plist-get embed :record))))
+      (when (and (bluesky-model-record-ref-p record)
+                 (bluesky-model-post-uri-p (plist-get record :uri)))
+        (plist-get record :uri)))))
+
 (defun bluesky--post-open-targets (post)
   "Return openable targets from POST."
   (let* ((record (plist-get post :record))
@@ -905,6 +917,14 @@ PRESERVE-POINT non-nil means do not move point to ITEM-ID."
          (session bluesky-feed-session)
          (author (plist-get post :author))
          (actor (bluesky--post-author-actor post))
+         (effective-embed (or (plist-get post :embed)
+                              (plist-get record :embed)))
+         (quoted-uri (bluesky--unhydrated-quoted-post-uri effective-embed))
+         (quoted-target
+          (when quoted-uri
+            (cons (format "Quoted post: %s" quoted-uri)
+                  (lambda ()
+                    (bluesky--open-thread-uri quoted-uri host session)))))
          (author-target
           (when actor
             (cons (format "Author timeline: @%s"
@@ -914,6 +934,8 @@ PRESERVE-POINT non-nil means do not move point to ITEM-ID."
          (targets (append (bluesky--facet-open-targets record)
                           (bluesky--embed-open-targets (plist-get post :embed))
                           (bluesky--embed-open-targets (plist-get record :embed))
+                          (when quoted-target
+                            (list quoted-target))
                           (when author-target
                             (list author-target)))))
     (seq-uniq targets (lambda (a b) (equal (cdr a) (cdr b))))))
@@ -1029,10 +1051,19 @@ like and repost actions."
         (setq updated
               (plist-put updated :embed
                          (bluesky--update-post-embed embed target-uri updater))))
+      (when-let* ((embeds (plist-get updated :embeds)))
+        (setq updated
+              (plist-put updated :embeds
+                         (vconcat
+                          (mapcar (lambda (embed)
+                                    (bluesky--update-post-embed
+                                     embed target-uri updater))
+                                  (append embeds nil))))))
       (when-let* ((record (plist-get updated :record)))
         (setq updated
               (plist-put updated :record
-                         (if (plist-get record :uri)
+                         (if (or (plist-get record :uri)
+                                 (bluesky-model-embedded-record-wrapper-p record))
                              (bluesky--update-post-view record target-uri updater)
                            (bluesky--update-post-record record target-uri updater)))))
       (when-let* ((value (plist-get updated :value)))
@@ -1066,24 +1097,31 @@ like and repost actions."
       updated)))
 
 (defun bluesky--update-notification-post (notification target-uri updater)
-  "Return NOTIFICATION updated with UPDATER when it matches TARGET-URI."
+  "Return NOTIFICATION updated with UPDATER when it contains TARGET-URI."
   (let ((post (bluesky--notification-post notification)))
-    (if (not (equal (plist-get post :uri) target-uri))
+    (if (not post)
         notification
       (let ((updated-post (bluesky--update-post-view
-                           post target-uri updater))
-            (updated (copy-sequence notification)))
-        (if (plist-member notification :bluesky-subject-post)
-            (plist-put updated :bluesky-subject-post updated-post)
-          (setq updated
-                (plist-put updated :record
-                           (plist-get updated-post :record)))
-          (dolist (prop '(:viewer :replyCount :repostCount :quoteCount
-                                  :likeCount))
-            (when (plist-member updated-post prop)
+                           post target-uri updater)))
+        (if (equal updated-post post)
+            notification
+          (let ((updated (copy-sequence notification)))
+            (cond
+             ((plist-member notification :bluesky-hydrated-post)
+              (plist-put updated :bluesky-hydrated-post updated-post))
+             ((plist-member notification :bluesky-subject-post)
+              (plist-put updated :bluesky-subject-post updated-post))
+             (t
               (setq updated
-                    (plist-put updated prop (plist-get updated-post prop))))))
-        updated))))
+                    (plist-put updated :record
+                               (plist-get updated-post :record)))
+              (dolist (prop '(:viewer :replyCount :repostCount :quoteCount
+                                      :likeCount))
+                (when (plist-member updated-post prop)
+                  (setq updated
+                        (plist-put updated prop
+                                   (plist-get updated-post prop)))))))
+            updated))))))
 
 (defun bluesky--update-current-post-state (target-uri updater)
   "Update TARGET-URI in the active Bluesky component state with UPDATER.
@@ -1782,14 +1820,109 @@ HANDLE identifies the user whose home timeline is being resolved."
   (equal (plist-get (plist-get notification :record) :$type)
          "app.bsky.feed.post"))
 
+(defun bluesky--post-batch (host handle uris)
+  "Return a future for post URIS from HOST using HANDLE.
+Resolve to nil rather than failing when the optional hydration request fails."
+  (futur-bind
+   (bluesky-conn-get-posts host handle uris)
+   (lambda (response) (append (plist-get response :posts) nil))
+   (lambda (_err) nil)))
+
+(defun bluesky--fetch-posts-by-uri (host handle uris)
+  "Return a future resolving to a hash table mapping URI to post view.
+Fetches URIS from HOST using HANDLE in batches of at most 25."
+  (let ((uris (seq-uniq (delq nil uris) #'equal)))
+    (if (null uris)
+        (futur-done (make-hash-table :test #'equal))
+      (futur-bind
+       (apply #'futur-list
+              (mapcar (lambda (batch)
+                        (bluesky--post-batch host handle batch))
+                      (seq-partition uris 25)))
+       (lambda (post-batches)
+         (let ((posts-by-uri (make-hash-table :test #'equal)))
+           (dolist (post (apply #'append post-batches))
+             (puthash (plist-get post :uri) post posts-by-uri))
+           posts-by-uri))))))
+
+(defun bluesky--resolve-unhydrated-embeds
+    (host handle value collect-uris apply-embeds &optional max-rounds
+          initial-posts-by-uri attempted-uris)
+  "Return a future resolving unhydrated embeds in VALUE from HOST using HANDLE.
+COLLECT-URIS is called with VALUE to return unhydrated post URIs.
+APPLY-EMBEDS is called with VALUE and a hash table mapping URI to post view.
+MAX-ROUNDS bounds the number of `getPosts' rounds.
+INITIAL-POSTS-BY-URI seeds already-fetched post views.
+ATTEMPTED-URIS lists post URIs already requested in an earlier fetch."
+  (let ((posts-by-uri (make-hash-table :test #'equal))
+        (attempted (make-hash-table :test #'equal))
+        (limit (or max-rounds bluesky-max-embed-hydration-rounds)))
+    (when initial-posts-by-uri
+      (maphash (lambda (uri post)
+                 (puthash uri post posts-by-uri)
+                 (puthash uri t attempted))
+               initial-posts-by-uri))
+    (dolist (uri attempted-uris)
+      (puthash uri t attempted))
+    (let ((initial (if (> (hash-table-count posts-by-uri) 0)
+                       (funcall apply-embeds value posts-by-uri)
+                     value)))
+      (cl-labels
+          ((step (current remaining)
+             (let ((pending (cl-remove-if
+                             (lambda (uri) (gethash uri attempted))
+                             (funcall collect-uris current))))
+               (if (or (null pending) (<= remaining 0))
+                   (futur-done current)
+                 (dolist (uri pending)
+                   (puthash uri t attempted))
+                 (futur-bind
+                  (bluesky--fetch-posts-by-uri host handle pending)
+                  (lambda (fetched)
+                    (maphash (lambda (uri post)
+                               (puthash uri post posts-by-uri))
+                             fetched)
+                    (step (funcall apply-embeds current posts-by-uri)
+                          (1- remaining))))))))
+        (step initial limit)))))
+
+(defun bluesky--posts-resolve-unhydrated-embeds
+    (host handle posts &optional max-rounds initial-posts-by-uri
+          attempted-uris)
+  "Return a future resolving unhydrated embeds in POSTS from HOST using HANDLE.
+MAX-ROUNDS bounds the number of hydration fetch rounds.
+INITIAL-POSTS-BY-URI seeds already-fetched post views.
+ATTEMPTED-URIS lists post URIs already requested in an earlier fetch."
+  (bluesky--resolve-unhydrated-embeds
+   host handle posts
+   #'bluesky-model-unhydrated-embed-post-uris
+   (lambda (current posts-by-uri)
+     (mapcar (lambda (post)
+               (bluesky-model-apply-hydrated-embeds post posts-by-uri))
+             current))
+   max-rounds
+   initial-posts-by-uri
+   attempted-uris))
+
+(defun bluesky--thread-resolve-unhydrated-embeds
+    (host handle thread &optional max-rounds)
+  "Return a future resolving unhydrated embeds in THREAD from HOST using HANDLE.
+MAX-ROUNDS bounds the number of hydration fetch rounds."
+  (bluesky--resolve-unhydrated-embeds
+   host handle thread
+   #'bluesky-model-thread-unhydrated-embed-post-uris
+   #'bluesky-model-thread-apply-hydrated-embeds
+   max-rounds))
+
 (defun bluesky--notification-post (notification)
   "Return NOTIFICATION as a post-like app-view object, if possible."
   (if (bluesky--post-record-notification-p notification)
-      (list :uri (plist-get notification :uri)
-            :cid (plist-get notification :cid)
-            :author (plist-get notification :author)
-            :record (plist-get notification :record)
-            :labels (plist-get notification :labels))
+      (or (plist-get notification :bluesky-hydrated-post)
+          (list :uri (plist-get notification :uri)
+                :cid (plist-get notification :cid)
+                :author (plist-get notification :author)
+                :record (plist-get notification :record)
+                :labels (plist-get notification :labels)))
     (plist-get notification :bluesky-subject-post)))
 
 (defun bluesky--notification-subject-post-uri (notification)
@@ -1802,10 +1935,17 @@ should be rendered and therefore do not need subject hydration."
                       :uri))
           (reason-subject (plist-get notification :reasonSubject)))
       (or record-subject-uri
-          (when (and reason-subject
-                     (string-match-p
-                      "/app\\.bsky\\.feed\\.post/" reason-subject))
+          (when (bluesky-model-post-uri-p reason-subject)
             reason-subject)))))
+
+(defun bluesky--notification-embed-post-uri (notification)
+  "Return NOTIFICATION's post URI when its post record has an unhydrated embed."
+  (when (and (bluesky--post-record-notification-p notification)
+             (not (plist-get notification :bluesky-hydrated-post))
+             (plist-get (plist-get notification :record) :embed))
+    (let ((uri (plist-get notification :uri)))
+      (when (bluesky-model-post-uri-p uri)
+        uri))))
 
 (defun bluesky--notification-subject-post-uris (notifications)
   "Return unique post subject URIs found in NOTIFICATIONS."
@@ -1814,45 +1954,59 @@ should be rendered and therefore do not need subject hydration."
          (mapcar #'bluesky--notification-subject-post-uri notifications))
    #'equal))
 
-(defun bluesky--notification-post-batch (host handle uris)
-  "Return a future for post URIS from HOST using HANDLE.
-Resolve to nil rather than failing when the optional hydration request fails."
-  (futur-bind
-   (bluesky-conn-get-posts host handle uris)
-   (lambda (response) (append (plist-get response :posts) nil))
-   (lambda (_err) nil)))
-
 (defun bluesky--notifications-response-resolve-subject-posts
     (host handle response)
-  "Return a future enriching notification RESPONSE with subject post views.
+  "Return a future enriching notification RESPONSE with hydrated post views.
 HOST and HANDLE identify the authenticated AppView request."
   (let* ((notifications (append (plist-get response :notifications) nil))
-         (uris (bluesky--notification-subject-post-uris notifications)))
+         (uris (seq-uniq
+                (append
+                 (bluesky--notification-subject-post-uris notifications)
+                 (delq nil
+                       (mapcar #'bluesky--notification-embed-post-uri
+                               notifications)))
+                #'equal)))
     (if (null uris)
         (futur-done response)
       (futur-bind
-       (apply #'futur-list
-              (mapcar (lambda (batch)
-                        (bluesky--notification-post-batch host handle batch))
-                      (seq-partition uris 25)))
-       (lambda (post-batches)
-         (let ((posts-by-uri (make-hash-table :test #'equal)))
-           (dolist (post (apply #'append post-batches))
-             (puthash (plist-get post :uri) post posts-by-uri))
-           (plist-put
-            (copy-sequence response)
-            :notifications
-            (vconcat
-             (mapcar
-              (lambda (notification)
-                (if-let* ((post
-                           (gethash
-                            (bluesky--notification-subject-post-uri notification)
-                            posts-by-uri)))
-                    (plist-put (copy-sequence notification)
-                               :bluesky-subject-post post)
-                  notification))
-              notifications)))))))))
+       (bluesky--fetch-posts-by-uri host handle uris)
+       (lambda (posts-by-uri)
+         (let (fetched-posts)
+           (maphash (lambda (_uri post) (push post fetched-posts))
+                    posts-by-uri)
+           (futur-bind
+            (bluesky--posts-resolve-unhydrated-embeds
+             host handle (nreverse fetched-posts)
+             nil posts-by-uri uris)
+            (lambda (resolved-posts)
+              (let ((resolved-by-uri (make-hash-table :test #'equal)))
+                (dolist (post resolved-posts)
+                  (puthash (plist-get post :uri) post resolved-by-uri))
+                (plist-put
+                 (copy-sequence response)
+                 :notifications
+                 (vconcat
+                  (mapcar
+                   (lambda (notification)
+                     (let ((subject-uri
+                            (bluesky--notification-subject-post-uri
+                             notification))
+                           (embed-uri
+                            (bluesky--notification-embed-post-uri
+                             notification)))
+                       (cond
+                        ((and subject-uri
+                              (gethash subject-uri resolved-by-uri))
+                         (plist-put (copy-sequence notification)
+                                    :bluesky-subject-post
+                                    (gethash subject-uri resolved-by-uri)))
+                        ((and embed-uri
+                              (gethash embed-uri resolved-by-uri))
+                         (plist-put (copy-sequence notification)
+                                    :bluesky-hydrated-post
+                                    (gethash embed-uri resolved-by-uri)))
+                        (t notification))))
+                   notifications))))))))))))
 
 (defun bluesky--notification-item-id (notification)
   "Return a stable item id for NOTIFICATION."
@@ -1865,21 +2019,27 @@ HOST and HANDLE identify the authenticated AppView request."
 
 (defun bluesky--notification-items (notifications)
   "Return navigable items for NOTIFICATIONS."
-  (mapcar (lambda (notification)
-            (let* ((id (bluesky--notification-item-id notification))
-                   (post (bluesky--notification-post notification)))
-              (list :id id
+  (let (items)
+    (dolist (notification notifications (nreverse items))
+      (let* ((id (bluesky--notification-item-id notification))
+             (post (bluesky--notification-post notification)))
+        (push (list :id id
                     :notification notification
                     :post post
-                    :render t)))
-          notifications))
+                    :render t)
+              items)
+        (when post
+          (dolist (quote (bluesky-model-flatten-posts
+                          (bluesky-model-post-quote-posts post)
+                          1 nil id))
+            (push quote items)))))))
 
 (defun bluesky--render-paged-feed
-    (host title empty-message fetch-key fetch-page page-posts posts cursor
+    (host handle title empty-message fetch-key fetch-page page-posts posts cursor
           loading error items selected-id refresh-requested extend-requested
           &optional preserve-next-highlight)
   "Render a paged Bluesky feed.
-HOST is the Bluesky host for the feed.
+HOST is the Bluesky host for the feed and HANDLE identifies the active account.
 TITLE is the heading text for the feed buffer.
 EMPTY-MESSAGE is shown when there are no posts.
 FETCH-KEY identifies the feed inputs for VUI effects.  FETCH-PAGE is called with
@@ -1924,13 +2084,20 @@ the next selected-post highlight should not move point."
      (vui-set-state :loading t)
      (vui-set-state :error nil))
     (bluesky--future-set-state
-     (funcall fetch-page nil)
+     (futur-bind
+      (funcall fetch-page nil)
+      (lambda (response)
+        (futur-bind
+         (bluesky--posts-resolve-unhydrated-embeds
+          host handle (funcall page-posts response))
+         (lambda (resolved-posts)
+           (list :cursor (plist-get response :cursor)
+                 :posts resolved-posts)))))
      :posts
-     (lambda (response)
-       (let ((new-posts (funcall page-posts response)))
-         (vui-batch
-          (vui-set-state :cursor (plist-get response :cursor)))
-         (bluesky--replace-posts-mark-new posts new-posts)))
+     (lambda (result)
+       (vui-batch
+        (vui-set-state :cursor (plist-get result :cursor)))
+       (bluesky--replace-posts-mark-new posts (plist-get result :posts)))
      :error)
     nil)
   (vui-use-effect (extend-requested)
@@ -1939,12 +2106,20 @@ the next selected-post highlight should not move point."
        (vui-set-state :loading t)
        (vui-set-state :error nil))
       (bluesky--future-set-state
-       (funcall fetch-page cursor)
+       (futur-bind
+        (funcall fetch-page cursor)
+        (lambda (response)
+          (futur-bind
+           (bluesky--posts-resolve-unhydrated-embeds
+            host handle (funcall page-posts response))
+           (lambda (resolved-posts)
+             (list :cursor (plist-get response :cursor)
+                   :posts resolved-posts)))))
        :posts
-       (lambda (response)
+       (lambda (result)
          (vui-batch
-          (vui-set-state :cursor (plist-get response :cursor)))
-         (bluesky--append-unique-posts posts (funcall page-posts response)))
+          (vui-set-state :cursor (plist-get result :cursor)))
+         (bluesky--append-unique-posts posts (plist-get result :posts)))
        :error))
     nil)
   (vui-vstack
@@ -2040,7 +2215,7 @@ mirror `bluesky--render-paged-feed'."
    (when loading
      (vui-text "Loading..." :face 'bluesky-muted))
    (if items
-       (vui-list items
+       (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
                  (lambda (item)
                    (let ((notification (plist-get item :notification)))
                      (vui-vstack
@@ -2075,6 +2250,7 @@ mirror `bluesky--render-paged-feed'."
   :render
   (bluesky--render-paged-feed
    host
+   handle
    (format "Timeline for %s" handle)
    "No posts loaded."
    (list 'timeline host handle)
@@ -2102,6 +2278,7 @@ mirror `bluesky--render-paged-feed'."
   :render
   (bluesky--render-paged-feed
    host
+   handle
    (format "Author timeline for %s" actor)
    "No author posts loaded."
    (list 'author host handle actor)
@@ -2124,6 +2301,7 @@ mirror `bluesky--render-paged-feed'."
   :render
   (bluesky--render-paged-feed
    host
+   handle
    title
    "No search results loaded."
    (list 'search host handle query tags)
@@ -2147,6 +2325,7 @@ mirror `bluesky--render-paged-feed'."
   :render
   (bluesky--render-paged-feed
    host
+   handle
    title
    "No feed posts loaded."
    (list 'custom-feed host handle feed)
@@ -2218,9 +2397,13 @@ mirror `bluesky--render-paged-feed'."
        (vui-set-state :loading t)
        (vui-set-state :error nil))
       (bluesky--future-set-state
-       (bluesky-conn-get-post-thread host handle uri 10 20)
+       (futur-bind
+        (bluesky-conn-get-post-thread host handle uri 10 20)
+        (lambda (resp)
+          (bluesky--thread-resolve-unhydrated-embeds
+           host handle (plist-get resp :thread))))
        :thread
-       (lambda (resp) (plist-get resp :thread))
+       #'identity
        :error)
       nil)
     (vui-vstack
