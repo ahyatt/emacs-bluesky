@@ -137,6 +137,7 @@ parent posts supplied by the feed entry, when available."
   (define-key map (kbd "R") #'bluesky-toggle-repost)
   (define-key map (kbd "b") #'bluesky-toggle-bookmark)
   (define-key map (kbd "r") #'bluesky-reply)
+  (define-key map (kbd "e") #'bluesky-edit-post)
   (define-key map (kbd "-") #'bluesky-toggle-thread-fold)
   (define-key map (kbd "RET") nil))
 
@@ -168,6 +169,7 @@ parent posts supplied by the feed entry, when available."
   (define-key map (kbd "R") #'bluesky-toggle-repost)
   (define-key map (kbd "b") #'bluesky-toggle-bookmark)
   (define-key map (kbd "r") #'bluesky-reply)
+  (define-key map (kbd "e") #'bluesky-edit-post)
   (define-key map (kbd "<TAB>") #'bluesky-toggle-thread-fold)
   (define-key map (kbd "TAB") #'bluesky-toggle-thread-fold)
   (define-key map (kbd "RET") #'bluesky-activate-or-open-thread))
@@ -1365,6 +1367,17 @@ SOURCE-FORMAT, REPLY-TO, REPLY-POLICY, ALLOW-EMBEDDING, and MEDIA mirror
      :host bluesky-host
      :session bluesky-feed-session
      :reply-to post
+     :source-buffer (current-buffer))))
+
+(defun bluesky-edit-post ()
+  "Open a buffer to edit the selected post."
+  (interactive nil bluesky-mode)
+  (let ((post (or (bluesky--selected-post)
+                  (user-error "No post selected"))))
+    (bluesky-post-edit
+     post
+     :host bluesky-host
+     :session bluesky-feed-session
      :source-buffer (current-buffer))))
 
 (defun bluesky--mount-feed-buffer (buffer-name component host session &optional pop)
