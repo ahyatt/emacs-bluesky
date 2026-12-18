@@ -50,6 +50,102 @@
     (should (equal (plist-get (plist-get post :record) :text)
                    "at://did/one/post"))))
 
+(ert-deftest bluesky-model-unwraps-raw-embed-record-strong-ref ()
+  (let* ((ref (list :uri "at://did:plc:x/app.bsky.feed.post/three"
+                    :cid "cid-three"))
+         (raw-wrapper (list :$type "app.bsky.embed.record"
+                            :record ref))
+         (unwrapped (bluesky-model-embedded-record-unwrap raw-wrapper)))
+    (should (bluesky-model-embedded-record-wrapper-p raw-wrapper))
+    (should (equal unwrapped ref))
+    (should (bluesky-model-record-ref-p unwrapped))
+    (should-not (bluesky-model-embedded-record-post raw-wrapper))))
+
+(ert-deftest bluesky-model-collects-and-hydrates-deep-unhydrated-embeds ()
+  (let* ((depth3-uri "at://did:plc:three/app.bsky.feed.post/3")
+         (depth2-uri "at://did:plc:two/app.bsky.feed.post/2")
+         (depth1-uri "at://did:plc:one/app.bsky.feed.post/1")
+         (depth0-uri "at://did:plc:zero/app.bsky.feed.post/0")
+         (depth2-view
+          (list :$type "app.bsky.embed.record#viewRecord"
+                :uri depth2-uri
+                :cid "cid-2"
+                :author (list :did "did:plc:two" :handle "two.test")
+                :value (list :$type "app.bsky.feed.post"
+                             :text "depth 2"
+                             :createdAt "2026-05-20T00:00:00Z"
+                             :embed
+                             (list :$type "app.bsky.embed.recordWithMedia"
+                                   :media (list :$type "app.bsky.embed.images"
+                                                :images [])
+                                   :record (list :$type "app.bsky.embed.record"
+                                                 :record (list :uri depth3-uri
+                                                               :cid "cid-3"))))))
+         (depth1-view
+          (list :$type "app.bsky.embed.record#viewRecord"
+                :uri depth1-uri
+                :cid "cid-1"
+                :author (list :did "did:plc:one" :handle "one.test")
+                :value (list :text "depth 1" :createdAt "2026-05-20T00:00:00Z")
+                :embeds (vector (list :$type "app.bsky.embed.record#view"
+                                      :record depth2-view))))
+         (depth0-post
+          (bluesky-model-test--post
+           depth0-uri
+           (list :$type "app.bsky.embed.record#view"
+                 :record depth1-view)))
+         (depth3-view (bluesky-model-test--record-view depth3-uri))
+         (posts-by-uri (make-hash-table :test #'equal)))
+    (should (equal (bluesky-model-unhydrated-embed-post-uris (list depth0-post))
+                   (list depth2-uri)))
+    (puthash depth2-uri
+             (list :uri depth2-uri
+                   :embed (list :$type "app.bsky.embed.recordWithMedia#view"
+                                :media (list :$type "app.bsky.embed.images#view"
+                                             :images [])
+                                :record (list :record depth3-view)))
+             posts-by-uri)
+    (let* ((hydrated (bluesky-model-apply-hydrated-embeds depth0-post
+                                                          posts-by-uri))
+           (items (bluesky-model-flatten-posts (list hydrated) 0 t)))
+      (should (equal (mapcar (lambda (item)
+                               (plist-get (plist-get item :post) :uri))
+                             items)
+                     (list depth0-uri depth1-uri depth2-uri depth3-uri)))
+      (should-not (bluesky-model-unhydrated-embed-post-uris (list hydrated))))))
+
+(ert-deftest bluesky-model-thread-hydrates-ancestor-and-reply-embeds ()
+  (let* ((parent-uri "at://did:plc:parent/app.bsky.feed.post/p")
+         (reply-uri "at://did:plc:reply/app.bsky.feed.post/r")
+         (raw-embed (list :$type "app.bsky.embed.record"
+                          :record (list :uri "at://did:plc:q/app.bsky.feed.post/q"
+                                        :cid "q-cid")))
+         (parent-post (list :uri parent-uri
+                            :author (list :did "did:plc:parent")
+                            :record (list :text "parent" :embed raw-embed)))
+         (reply-post (list :uri reply-uri
+                           :author (list :did "did:plc:reply")
+                           :record (list :text "reply" :embed raw-embed)))
+         (focal-post (bluesky-model-test--post "at://did:plc:f/app.bsky.feed.post/f"))
+         (thread (list :post focal-post
+                       :parent (list :post parent-post)
+                       :replies (vector (list :post reply-post))))
+         (hydrated-embed (list :$type "app.bsky.embed.record#view"
+                               :record (bluesky-model-test--record-view
+                                        "at://did:plc:q/app.bsky.feed.post/q")))
+         (posts-by-uri (make-hash-table :test #'equal)))
+    (should (equal (bluesky-model-thread-unhydrated-embed-post-uris thread)
+                   (list parent-uri reply-uri)))
+    (puthash parent-uri (list :uri parent-uri :embed hydrated-embed) posts-by-uri)
+    (puthash reply-uri (list :uri reply-uri :embed hydrated-embed) posts-by-uri)
+    (let ((updated (bluesky-model-thread-apply-hydrated-embeds thread posts-by-uri)))
+      (should (equal (plist-get (plist-get (plist-get updated :parent) :post) :embed)
+                     hydrated-embed))
+      (should (equal (plist-get (plist-get (aref (plist-get updated :replies) 0) :post)
+                                :embed)
+                     hydrated-embed))
+      (should-not (bluesky-model-thread-unhydrated-embed-post-uris updated)))))
+
 (ert-deftest bluesky-model-flattens-quoted-posts-as-navigation-items ()
   (let* ((quote (bluesky-model-test--record-view "at://did/quote/post"))
          (post (bluesky-model-test--post

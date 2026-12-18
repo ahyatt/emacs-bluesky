@@ -937,6 +937,178 @@
                           :likeCount)
                2))))
 
+(ert-deftest bluesky-posts-resolve-unhydrated-embeds-hydrates-deep-quotes ()
+  (let* ((depth3-uri "at://did:plc:three/app.bsky.feed.post/3")
+         (depth2-uri "at://did:plc:two/app.bsky.feed.post/2")
+         (depth1-uri "at://did:plc:one/app.bsky.feed.post/1")
+         (depth0-uri "at://did:plc:zero/app.bsky.feed.post/0")
+         (depth2-view
+          (list :$type "app.bsky.embed.record#viewRecord"
+                :uri depth2-uri
+                :cid "cid-2"
+                :author (list :did "did:plc:two" :handle "two.test")
+                :value (list :$type "app.bsky.feed.post"
+                             :text "depth 2"
+                             :createdAt "2026-05-20T00:00:00Z"
+                             :embed
+                             (list :$type "app.bsky.embed.recordWithMedia"
+                                   :media (list :$type "app.bsky.embed.images"
+                                                :images [])
+                                   :record (list :$type "app.bsky.embed.record"
+                                                 :record (list :uri depth3-uri
+                                                               :cid "cid-3"))))))
+         (depth1-view
+          (list :$type "app.bsky.embed.record#viewRecord"
+                :uri depth1-uri
+                :cid "cid-1"
+                :author (list :did "did:plc:one" :handle "one.test")
+                :value (list :text "depth 1" :createdAt "2026-05-20T00:00:00Z")
+                :embeds (vector (list :$type "app.bsky.embed.record#view"
+                                      :record depth2-view))))
+         (depth0-post
+          (list :uri depth0-uri
+                :cid "cid-0"
+                :author (list :did "did:plc:zero" :handle "zero.test")
+                :record (list :text "depth 0" :createdAt "2026-05-20T00:00:00Z")
+                :embed (list :$type "app.bsky.embed.record#view"
+                             :record depth1-view)))
+         (depth3-view
+          (list :$type "app.bsky.embed.record#viewRecord"
+                :uri depth3-uri
+                :cid "cid-3"
+                :author (list :did "did:plc:three" :handle "three.test")
+                :value (list :text "depth 3 text"
+                             :createdAt "2026-05-20T00:00:00Z")))
+         requested-uris)
+    (cl-letf (((symbol-function 'bluesky-conn-get-posts)
+               (lambda (_host _handle uris)
+                 (setq requested-uris uris)
+                 (futur-done
+                  (list :posts
+                        (vector
+                         (list :uri depth2-uri
+                               :embed
+                               (list :$type "app.bsky.embed.recordWithMedia#view"
+                                     :media (list :$type "app.bsky.embed.images#view"
+                                                  :images [])
+                                     :record (list :record depth3-view)))))))))
+      (let* ((resolved (futur-blocking-wait-to-get-result
+                        (bluesky--posts-resolve-unhydrated-embeds
+                         "host" "handle" (list depth0-post))))
+             (items (bluesky-model-flatten-posts resolved 0 t)))
+        (should (equal requested-uris (list depth2-uri)))
+        (should (equal (mapcar (lambda (item)
+                                 (plist-get (plist-get item :post) :uri))
+                               items)
+                       (list depth0-uri depth1-uri depth2-uri depth3-uri)))))))
+
+(ert-deftest bluesky-posts-resolve-unhydrated-embeds-skips-when-hydrated ()
+  (let ((called nil)
+        (post (list :uri "at://did:plc:zero/app.bsky.feed.post/0"
+                    :author (list :did "did:plc:zero")
+                    :record (list :text "plain"))))
+    (cl-letf (((symbol-function 'bluesky-conn-get-posts)
+               (lambda (&rest _args)
+                 (setq called t)
+                 (futur-done (list :posts [])))))
+      (should (equal (futur-blocking-wait-to-get-result
+                      (bluesky--posts-resolve-unhydrated-embeds
+                       "host" "handle" (list post)))
+                     (list post)))
+      (should-not called))))
+
+(ert-deftest bluesky-notifications-hydrate-quote-notification-embed ()
+  (let* ((quote-uri "at://did:plc:quoter/app.bsky.feed.post/q1")
+         (quoted-uri "at://did:plc:me/app.bsky.feed.post/orig")
+         (notification
+          (list :uri quote-uri
+                :cid "q1-cid"
+                :author (list :did "did:plc:quoter")
+                :reason "quote"
+                :reasonSubject quoted-uri
+                :record (list :$type "app.bsky.feed.post"
+                              :text "quoting you"
+                              :embed (list :$type "app.bsky.embed.record"
+                                           :record (list :uri quoted-uri
+                                                         :cid "orig-cid")))))
+         (hydrated-post
+          (list :uri quote-uri
+                :cid "q1-cid"
+                :author (list :did "did:plc:quoter")
+                :record (plist-get notification :record)
+                :embed (list :$type "app.bsky.embed.record#view"
+                             :record (list :$type "app.bsky.embed.record#viewRecord"
+                                           :uri quoted-uri
+                                           :author (list :did "did:plc:me")
+                                           :value (list :text "original"))))))
+    (cl-letf (((symbol-function 'bluesky-conn-get-posts)
+               (lambda (_host _handle uris)
+                 (should (equal uris (list quote-uri)))
+                 (futur-done (list :posts (vector hydrated-post))))))
+      (let* ((response (futur-blocking-wait-to-get-result
+                        (bluesky--notifications-response-resolve-subject-posts
+                         "host" "handle"
+                         (list :notifications (vector notification)))))
+             (resolved (aref (plist-get response :notifications) 0)))
+        (should (equal (bluesky--notification-post resolved) hydrated-post))))))
+
+(ert-deftest bluesky-post-open-targets-includes-unhydrated-quoted-post ()
+  (let* ((quoted-uri "at://did:plc:q/app.bsky.feed.post/1")
+         (unhydrated-post
+          (list :uri "at://did:plc:a/app.bsky.feed.post/2"
+                :author (list :did "did:plc:a" :handle "a.test")
+                :record (list :text "quoting"
+                              :embed (list :$type "app.bsky.embed.recordWithMedia"
+                                           :media (list :$type "app.bsky.embed.images"
+                                                        :images [])
+                                           :record (list :$type "app.bsky.embed.record"
+                                                         :record (list :uri quoted-uri
+                                                                       :cid "cid-1"))))))
+         (hydrated-post
+          (append unhydrated-post
+                  (list :embed
+                        (list :$type "app.bsky.embed.record#view"
+                              :record (list :$type "app.bsky.embed.record#viewRecord"
+                                            :uri quoted-uri
+                                            :author (list :did "did:plc:q")
+                                            :value (list :text "quoted"))))))
+         (unhydrated-targets (bluesky--post-open-targets unhydrated-post))
+         (hydrated-targets (bluesky--post-open-targets hydrated-post)))
+    (should (assoc (format "Quoted post: %s" quoted-uri) unhydrated-targets))
+    (should-not (assoc (format "Quoted post: %s" quoted-uri) hydrated-targets))))
+
+(ert-deftest bluesky-post-action-update-finds-nested-view-record-embeds ()
+  (let* ((depth3-uri "at://did:plc:three/app.bsky.feed.post/3")
+         (depth3 (list :$type "app.bsky.embed.record#viewRecord"
+                       :uri depth3-uri
+                       :author (list :did "did:plc:three")
+                       :value (list :text "depth 3")
+                       :likeCount 4))
+         (depth2 (list :$type "app.bsky.embed.record#viewRecord"
+                       :uri "at://did:plc:two/app.bsky.feed.post/2"
+                       :author (list :did "did:plc:two")
+                       :value (list :text "depth 2")
+                       :embeds (vector (list :$type "app.bsky.embed.recordWithMedia#view"
+                                             :record (list :record depth3)))))
+         (root (list :uri "at://did:plc:one/app.bsky.feed.post/1"
+                     :author (list :did "did:plc:one")
+                     :record (list :text "depth 1")
+                     :embed (list :$type "app.bsky.embed.record#view"
+                                  :record depth2)))
+         (updated (bluesky--update-post-view
+                   root depth3-uri
+                   (lambda (post)
+                     (bluesky--post-with-updated-action
+                      post 'like t "at://did/like/3"))))
+         (updated-depth2 (plist-get (plist-get updated :embed) :record))
+         (updated-depth3 (plist-get
+                          (plist-get (aref (plist-get updated-depth2 :embeds) 0)
+                                     :record)
+                          :record)))
+    (should (= (plist-get updated-depth3 :likeCount) 5))
+    (should (equal (plist-get (plist-get updated-depth3 :viewer) :like)
+                   "at://did/like/3"))))
+
 (provide 'bluesky-test)
 
 ;;; bluesky-test.el ends here
