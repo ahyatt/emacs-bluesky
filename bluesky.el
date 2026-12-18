@@ -194,6 +194,9 @@ parent posts supplied by the feed entry, when available."
 (defvar-local bluesky-feed-root nil
   "The VUI root instance for the Bluesky feed.")
 
+(defvar-local bluesky-feed-source nil
+  "Plist describing the upstream source of the current Bluesky feed buffer.")
+
 (defvar-local bluesky-current-post-overlay nil
   "Overlay or overlays highlighting the current Bluesky post.")
 
@@ -1137,6 +1140,15 @@ Return a list of display updates shaped as (ITEM-ID OLD-STATS NEW-STATS)."
                (mapcar (lambda (post)
                          (bluesky--update-post-view post target-uri updater))
                        (plist-get state :posts)))))
+      (when (plist-member state :evaluated)
+        (setq state
+              (plist-put
+               state :evaluated
+               (mapcar (lambda (pair)
+                         (cons (bluesky--update-post-view
+                                (car pair) target-uri updater)
+                               (cdr pair)))
+                       (plist-get state :evaluated)))))
       (when (plist-member state :thread)
         (setq state
               (plist-put state :thread
@@ -1367,9 +1379,11 @@ SOURCE-FORMAT, REPLY-TO, REPLY-POLICY, ALLOW-EMBEDDING, and MEDIA mirror
      :reply-to post
      :source-buffer (current-buffer))))
 
-(defun bluesky--mount-feed-buffer (buffer-name component host session &optional pop)
+(defun bluesky--mount-feed-buffer
+    (buffer-name component host session &optional pop source)
   "Mount COMPONENT in BUFFER-NAME using HOST and SESSION.
-When POP is non-nil, display the resulting buffer."
+When POP is non-nil, display the resulting buffer.
+SOURCE, when non-nil, is stored in `bluesky-feed-source'."
   (let ((buffer (get-buffer-create buffer-name)))
     (with-current-buffer buffer
       (bluesky-mode))
@@ -1380,7 +1394,8 @@ When POP is non-nil, display the resulting buffer."
         (setq-local bluesky-current-post-overlay nil)
         (setq-local bluesky-host host)
         (setq-local bluesky-feed-session session)
-        (setq-local bluesky-feed-root root))
+        (setq-local bluesky-feed-root root)
+        (setq-local bluesky-feed-source source))
       (when pop
         (pop-to-buffer (vui-instance-buffer root)))
       root)))
@@ -1396,13 +1411,15 @@ When POP is non-nil, display the resulting buffer."
        :actor actor)
      host
      session
-     t)))
+     t
+     (list :type 'author :actor actor))))
 
 (defun bluesky--open-search-timeline (query host session &optional tags title buffer-name)
   "Open a search timeline for QUERY on HOST using SESSION.
 TAGS is an optional vector of tag filters.  TITLE and BUFFER-NAME customize the
 rendered heading and buffer."
-  (let ((query (bluesky--normalize-search-query query)))
+  (let* ((query (bluesky--normalize-search-query query))
+         (resolved-title (or title (format "Search for %s" query))))
     (bluesky--mount-feed-buffer
      (or buffer-name (bluesky--search-timeline-buffer-name query))
      (vui-component 'bluesky-search-timeline
@@ -1410,10 +1427,11 @@ rendered heading and buffer."
        :handle (plist-get session :handle)
        :query query
        :tags tags
-       :title (or title (format "Search for %s" query)))
+       :title resolved-title)
      host
      session
-     t)))
+     t
+     (list :type 'search :query query :tags tags :title resolved-title))))
 
 (defun bluesky--open-tag-timeline (tag host session)
   "Open a tag timeline for TAG on HOST using SESSION."
@@ -1443,7 +1461,8 @@ heading and buffer label."
        :title title)
      host
      session
-     t)))
+     t
+     (list :type 'feed :uri feed-uri :title title))))
 
 (defun bluesky--open-notifications (host session &optional reasons title)
   "Open notifications on HOST using SESSION.
@@ -2611,7 +2630,9 @@ HOST is the Bluesky server to connect to."
         :host host
         :handle (plist-get session :handle))
       host
-      session))
+      session
+      nil
+      '(:type timeline)))
    username
    password
    host

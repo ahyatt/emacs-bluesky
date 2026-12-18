@@ -414,6 +414,46 @@
     (should-not (string-match-p "unsupported quoted record" rendered-with-media))
     (should (string-match-p "\\[quoted list\\]" rendered-list))))
 
+(ert-deftest bluesky-ui-post-renders-filter-banner ()
+  (let* ((post (append (bluesky-ui-test--post "at://did/post/1" "hello world")
+                       (list :bluesky-filter-banner "Matched: Emacs")))
+         (custom-face-post
+          (append (bluesky-ui-test--post "at://did/post/2" "hello custom")
+                  (list :bluesky-filter-banner "Custom banner"
+                        :bluesky-filter-banner-face 'warning)))
+         (unavailable-post
+          (list :$type "app.bsky.feed.defs#notFoundPost"
+                :uri "at://did/post/3"
+                :bluesky-filter-banner "Unavailable banner"))
+         (empty-banner-post
+          (append (bluesky-ui-test--post "at://did/post/4" "plain text")
+                  (list :bluesky-filter-banner "")))
+         (quoted-post-node
+          (let ((bluesky-ui--quoted-post t))
+            (bluesky-ui-post nil post nil 0 t))))
+    (with-temp-buffer
+      (vui-render (bluesky-ui-post nil post nil 0 t) (current-buffer))
+      (let ((text (buffer-string)))
+        (should (string-match-p "\\`Matched: Emacs\nAuthor" text))
+        (goto-char (point-min))
+        (should (eq (get-text-property (point) 'face) 'bluesky-filter-banner))))
+    (with-temp-buffer
+      (vui-render (bluesky-ui-post nil custom-face-post nil 0 t) (current-buffer))
+      (goto-char (point-min))
+      (should (looking-at-p "Custom banner"))
+      (should (eq (get-text-property (point) 'face) 'warning)))
+    (should (string-match-p
+             "\\`Unavailable banner\n\\[post not found\\]"
+             (bluesky-ui-test--render-string
+              (bluesky-ui-post nil unavailable-post nil 0 t))))
+    (should (string-match-p
+             "\\`Author"
+             (bluesky-ui-test--render-string
+              (bluesky-ui-post nil empty-banner-post nil 0 t))))
+    (let ((quoted-text (bluesky-ui-test--render-string quoted-post-node)))
+      (should-not (string-match-p "Matched: Emacs" quoted-text))
+      (should (string-match-p "\\`Quoted post\nAuthor" quoted-text)))))
+
 (provide 'bluesky-ui-test)
 
 ;;; bluesky-ui-test.el ends here

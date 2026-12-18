@@ -128,6 +128,10 @@ Images are loaded asynchronously through `bluesky-ui--image-queue'."
   '((t :inherit shadow))
   "Face for image placeholders.")
 
+(defface bluesky-filter-banner
+  '((t :inherit font-lock-comment-face))
+  "Face for filter banner lines rendered above filtered Bluesky posts.")
+
 (defvar bluesky-ui--item-id nil
   "Current navigable Bluesky item id while rendering.")
 
@@ -728,10 +732,20 @@ When OMIT-SEPARATOR is non-nil, do not draw the leading post separator."
            (bluesky-ui--line-prefix post-prefix)
            (bluesky-ui--thread-depth depth)
            (bluesky-ui--thread-block-id
-            (or bluesky-ui--thread-block-id post-item-id)))
+            (or bluesky-ui--thread-block-id post-item-id))
+           (filter-banner (and (not bluesky-ui--quoted-post)
+                               (plist-get post :bluesky-filter-banner)))
+           (filter-banner-node
+            (when (and (stringp filter-banner)
+                       (not (string-empty-p filter-banner)))
+              (bluesky-ui--text
+               filter-banner
+               :face (or (plist-get post :bluesky-filter-banner-face)
+                         'bluesky-filter-banner)))))
       (if (not record)
           (vui-vstack
            (unless omit-separator (bluesky-ui--separator depth))
+           filter-banner-node
            (when bluesky-ui--quoted-post
              (bluesky-ui--fragment
               (bluesky-ui--text "Quoted post" :face 'bluesky-quote-label)
@@ -743,6 +757,7 @@ When OMIT-SEPARATOR is non-nil, do not draw the leading post separator."
            (bluesky-ui--text ""))
         (vui-vstack
          (unless omit-separator (bluesky-ui--separator depth))
+         filter-banner-node
          (bluesky-ui--fragment
           (when bluesky-ui--quoted-post
             (bluesky-ui--fragment
