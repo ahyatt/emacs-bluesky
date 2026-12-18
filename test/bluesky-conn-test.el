@@ -51,12 +51,12 @@
                   :future))
       (should (equal call
                      '("bsky.social" "user.test" get
-                        "app.bsky.notification.listNotifications"
-                        :cursor "cursor"
-                        :limit 50
-                        :reasons ["like" "reply"]
-                        :priority nil
-                        :seenAt nil))))))
+                       "app.bsky.notification.listNotifications"
+                       :cursor "cursor"
+                       :limit 50
+                       :reasons ["like" "reply"]
+                       :priority nil
+                       :seenAt nil))))))
 
 (ert-deftest bluesky-conn-get-posts-uses-repeated-uris ()
   (let (call)
@@ -80,6 +80,70 @@
   (should-error (bluesky-conn-get-posts "host" "handle" nil))
   (should-error
    (bluesky-conn-get-posts "host" "handle" (make-list 26 "uri"))))
+
+(ert-deftest bluesky-conn-get-record-parses-at-uri ()
+  (let (call)
+    (cl-letf (((symbol-function 'bluesky-conn-call-authed)
+               (lambda (&rest args)
+                 (setq call args)
+                 :future)))
+      (should (eq (bluesky-conn-get-record
+                   "bsky.social" "user.test"
+                   "at://did:plc:user/app.bsky.feed.post/rkey1")
+                  :future))
+      (should (equal call
+                     '("bsky.social" "user.test" get
+                       "com.atproto.repo.getRecord"
+                       :repo "did:plc:user"
+                       :collection "app.bsky.feed.post"
+                       :rkey "rkey1"
+                       :cid nil)))
+      (should (eq (bluesky-conn-get-record
+                   "bsky.social" "user.test"
+                   "at://did:plc:user/app.bsky.feed.post/rkey1"
+                   "cid-1")
+                  :future))
+      (should (equal call
+                     '("bsky.social" "user.test" get
+                       "com.atproto.repo.getRecord"
+                       :repo "did:plc:user"
+                       :collection "app.bsky.feed.post"
+                       :rkey "rkey1"
+                       :cid "cid-1"))))))
+
+(ert-deftest bluesky-conn-put-record-parses-at-uri-and-swap-record ()
+  (let (call
+        (record (list :$type "app.bsky.feed.post"
+                      :text "Updated"
+                      :createdAt "2026-12-18T12:00:00Z")))
+    (cl-letf (((symbol-function 'bluesky-conn-call-authed)
+               (lambda (&rest args)
+                 (setq call args)
+                 :future)))
+      (should (eq (bluesky-conn-put-record
+                   "bsky.social" "user.test"
+                   "at://did:plc:user/app.bsky.feed.post/rkey1"
+                   record "old-cid")
+                  :future))
+      (should (equal call
+                     `("bsky.social" "user.test" post
+                       "com.atproto.repo.putRecord"
+                       :repo "did:plc:user"
+                       :collection "app.bsky.feed.post"
+                       :rkey "rkey1"
+                       :record ,record
+                       :swapRecord "old-cid")))
+      (should (eq (bluesky-conn-put-record
+                   "bsky.social" "user.test"
+                   "at://did:plc:user/app.bsky.feed.post/rkey1"
+                   record)
+                  :future))
+      (should (equal (plist-get (nthcdr 4 call) :swapRecord) nil)))))
+
+(ert-deftest bluesky-conn-record-helpers-reject-invalid-at-uri ()
+  (should-error (bluesky-conn-get-record "bsky.social" "user.test" "https://example.com"))
+  (should-error (bluesky-conn-get-record "bsky.social" "user.test" nil))
+  (should-error (bluesky-conn-put-record "bsky.social" "user.test" "invalid" '(:text "x"))))
 
 (ert-deftest bluesky-conn-created-at-uses-utc ()
   (let (args)

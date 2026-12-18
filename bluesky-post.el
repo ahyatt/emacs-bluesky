@@ -56,8 +56,11 @@ not font styling such as bold, italics, underline, strike-through, or code."
   :group 'bluesky)
 
 (define-error 'bluesky-post-text-too-long
-  "Post exceeds Bluesky length limits"
-  'user-error)
+              "Post exceeds Bluesky length limits"
+              'user-error)
+
+(define-error 'bluesky-post-edit-conflict
+              "Post changed since editing started")
 
 (defface bluesky-post-context
   '((t :inherit shadow))
@@ -84,6 +87,15 @@ not font styling such as bold, italics, underline, strike-through, or code."
 
 (defvar-local bluesky-post-reply-to nil
   "Post being replied to in the current compose buffer, or nil.")
+
+(defvar-local bluesky-post-edit-post nil
+  "Post view being edited in the current compose buffer, or nil.")
+
+(defvar-local bluesky-post-edit-initial-text nil
+  "Initial editable text of the post being edited, or nil.")
+
+(defvar-local bluesky-post--edit-timer nil
+  "Timer updating the edit countdown in the compose header line.")
 
 (defvar-local bluesky-post-source-buffer nil
   "Buffer that opened the current compose buffer.")
@@ -124,6 +136,15 @@ italics, so those markers remain literal post text.")
 (defconst bluesky-post--video-size-limit 100000000
   "Maximum video blob size accepted by app.bsky.embed.video.")
 
+(defconst bluesky-post--edit-window-seconds 300
+  "Bluesky edit window in seconds from `indexedAt' (5 minutes).")
+
+(defvar bluesky-post--edit-confirm-attempts 15
+  "Maximum `app.bsky.feed.getPosts' attempts to confirm an edit on AppView.")
+
+(defvar bluesky-post--edit-confirm-interval 1.0
+  "Delay in seconds between `app.bsky.feed.getPosts' edit confirmation checks.")
+
 (define-derived-mode bluesky-post-mode text-mode "Bluesky-Post"
   "Major mode for composing Bluesky posts.
 Use \\<bluesky-post-mode-map>\\[bluesky-post-submit] to submit and
@@ -141,6 +162,81 @@ Use \\<bluesky-post-mode-map>\\[bluesky-post-submit] to submit and
   "Return non-nil when POST does not allow replies."
   (bluesky-post--json-truthy-p
    (plist-get (plist-get post :viewer) :replyDisabled)))
+
+(defun bluesky-post--post-indexed-time (post)
+  "Return POST's `indexedAt' timestamp as an Emacs time value, or nil."
+  (let ((indexed-at (plist-get post :indexedAt)))
+    (when (and (stringp indexed-at)
+               (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}T"
+                               indexed-at))
+      (ignore-errors (date-to-time indexed-at)))))
+
+(defun bluesky-post-edit-time-remaining (post &optional now)
+  "Return seconds remaining to edit POST relative to NOW.
+Measured from POST's `indexedAt' against `bluesky-post--edit-window-seconds',
+matching Bluesky's AppView edit window.  Return 0.0 once expired or if
+`indexedAt' is missing or invalid."
+  (if-let* ((indexed-time (bluesky-post--post-indexed-time post)))
+      (let* ((now (or now (current-time)))
+             (elapsed (float-time (time-subtract now indexed-time)))
+             (remaining (- bluesky-post--edit-window-seconds elapsed)))
+        (min (float bluesky-post--edit-window-seconds)
+             (max 0.0 remaining)))
+    0.0))
+
+(defun bluesky-post--format-edit-time-remaining (seconds)
+  "Format SECONDS remaining as m:ss, rounding up."
+  (let* ((total (max 0 (ceiling seconds)))
+         (minutes (/ total 60))
+         (secs (mod total 60)))
+    (format "%d:%02d" minutes secs)))
+
+(defun bluesky-post--session-owns-post-p (post session)
+  "Return non-nil when SESSION belongs to the author of POST."
+  (let* ((author (plist-get post :author))
+         (author-did (plist-get author :did))
+         (session-did (plist-get session :did))
+         (author-handle (plist-get author :handle))
+         (session-handle (plist-get session :handle)))
+    (cond
+     ((and (stringp author-did) (not (string-empty-p author-did))
+           (stringp session-did) (not (string-empty-p session-did)))
+      (equal author-did session-did))
+     ((and (stringp author-handle) (not (string-empty-p author-handle))
+           (stringp session-handle) (not (string-empty-p session-handle)))
+      (equal (downcase author-handle) (downcase session-handle)))
+     (t nil))))
+
+(defun bluesky-post-edit-ineligible-reason (post session &optional now)
+  "Return a human-readable reason why POST cannot be edited, or nil if editable.
+SESSION identifies the active account.  NOW overrides `current-time' for
+checking the 5-minute edit window."
+  (cond
+   ((null post)
+    "No post selected")
+   ((null session)
+    "No Bluesky session available")
+   ((not (bluesky-post--session-owns-post-p post session))
+    "You can only edit your own posts")
+   ((not (and (stringp (plist-get post :uri))
+              (stringp (plist-get post :cid))))
+    "Post cannot be edited without a URI and CID")
+   ((not (string-match-p "/app\\.bsky\\.feed\\.post/" (plist-get post :uri)))
+    "Only Bluesky posts can be edited")
+   ((plist-get post :editedAt)
+    "This post has already been edited")
+   ((<= (bluesky-post-edit-time-remaining post now) 0)
+    "The 5-minute edit window for this post has expired")
+   (t nil)))
+
+(defun bluesky-post-editable-p (post session &optional now)
+  "Return non-nil when POST can be edited by SESSION at NOW."
+  (null (bluesky-post-edit-ineligible-reason post session now)))
+
+(defun bluesky-post--edit-has-embed-p (post)
+  "Return non-nil when POST has an attached embed."
+  (or (plist-get post :embed)
+      (plist-get (plist-get post :record) :embed)))
 
 (defun bluesky-post--format-label (symbol)
   "Return a display label for SYMBOL."
@@ -226,26 +322,48 @@ Use \\<bluesky-post-mode-map>\\[bluesky-post-submit] to submit and
          (chars (bluesky-post--character-count text))
          (bytes (bluesky-post--byte-count text))
          (over (bluesky-post--over-limit-p text))
-         (media (bluesky-post--media-summary))
          (count (format "%d/%d chars %d/%d bytes"
                         chars bluesky-post-character-limit
                         bytes bluesky-post-byte-limit))
-         (count-face (if over 'error 'mode-line-emphasis))
-         (status (cond
-                  (bluesky-post-submitting "Submitting")
-                  (over "Too long")
-                  ((and (string-empty-p text) (not bluesky-post-media)) "Empty")
-                  (t "Ready"))))
-    (concat
-     "C-c C-c Post  C-c C-k Cancel  "
-     "C-c C-f Format:" (bluesky-post--format-label bluesky-post-source-format)
-     "  C-c C-r Replies:" (bluesky-post--format-label bluesky-post-reply-policy)
-     "  C-c C-e Embeds:" (if bluesky-post-allow-embedding "On" "Off")
-     "  C-c C-a Media:" media
-     "  "
-     (propertize count 'face count-face)
-     "  "
-     (propertize status 'face (if over 'error 'mode-line-emphasis)))))
+         (count-face (if over 'error 'mode-line-emphasis)))
+    (if bluesky-post-edit-post
+        (let* ((remaining (bluesky-post-edit-time-remaining bluesky-post-edit-post))
+               (expired (<= remaining 0))
+               (has-media (bluesky-post--edit-has-embed-p bluesky-post-edit-post))
+               (window-str (propertize
+                            (format "%s left"
+                                    (bluesky-post--format-edit-time-remaining
+                                     remaining))
+                            'face (if expired 'error 'mode-line-emphasis)))
+               (status (cond
+                        (bluesky-post-submitting "Submitting")
+                        (expired "Expired")
+                        (over "Too long")
+                        ((and (string-empty-p text) (not has-media)) "Empty")
+                        (t "Ready")))
+               (status-face (if (or over expired) 'error 'mode-line-emphasis)))
+          (concat
+           "C-c C-c Save  C-c C-k Cancel  "
+           "C-c C-f Format:" (bluesky-post--format-label bluesky-post-source-format)
+           "  " window-str
+           "  " (propertize count 'face count-face)
+           "  " (propertize status 'face status-face)))
+      (let* ((media (bluesky-post--media-summary))
+             (status (cond
+                      (bluesky-post-submitting "Submitting")
+                      (over "Too long")
+                      ((and (string-empty-p text) (not bluesky-post-media)) "Empty")
+                      (t "Ready"))))
+        (concat
+         "C-c C-c Post  C-c C-k Cancel  "
+         "C-c C-f Format:" (bluesky-post--format-label bluesky-post-source-format)
+         "  C-c C-r Replies:" (bluesky-post--format-label bluesky-post-reply-policy)
+         "  C-c C-e Embeds:" (if bluesky-post-allow-embedding "On" "Off")
+         "  C-c C-a Media:" media
+         "  "
+         (propertize count 'face count-face)
+         "  "
+         (propertize status 'face (if over 'error 'mode-line-emphasis)))))))
 
 (defun bluesky-post--after-change (&rest _args)
   "Refresh compose feedback after edits."
@@ -269,6 +387,8 @@ Use \\<bluesky-post-mode-map>\\[bluesky-post-submit] to submit and
 (defun bluesky-post-cycle-reply-policy ()
   "Cycle the reply policy for the post being composed."
   (interactive nil bluesky-post-mode)
+  (when bluesky-post-edit-post
+    (user-error "Cannot change reply policy when editing a post"))
   (setq bluesky-post-reply-policy
         (bluesky-post--cycle bluesky-post-reply-policy
                              bluesky-post--reply-policies))
@@ -279,6 +399,8 @@ Use \\<bluesky-post-mode-map>\\[bluesky-post-submit] to submit and
 (defun bluesky-post-toggle-embedding ()
   "Toggle whether the post may be embedded by other posts."
   (interactive nil bluesky-post-mode)
+  (when bluesky-post-edit-post
+    (user-error "Cannot change embedding settings when editing a post"))
   (setq bluesky-post-allow-embedding (not bluesky-post-allow-embedding))
   (force-mode-line-update)
   (message "Bluesky embeds: %s" (if bluesky-post-allow-embedding "on" "off")))
@@ -346,15 +468,20 @@ Use \\<bluesky-post-mode-map>\\[bluesky-post-submit] to submit and
 (defun bluesky-post-add-media (file alt)
   "Attach media FILE with ALT text to the current post."
   (interactive
-   (let* ((file (read-file-name "Attach media: " nil nil t))
-          (mime-type (bluesky-post--mime-type file))
-          (kind (bluesky-post--media-kind mime-type)))
-     (unless kind
-       (user-error "Unsupported media type: %s" mime-type))
-     (list file
-           (read-string
-            (if (eq kind 'image) "Alt text: " "Video alt text: "))))
+   (progn
+     (when bluesky-post-edit-post
+       (user-error "Cannot change media when editing a post"))
+     (let* ((file (read-file-name "Attach media: " nil nil t))
+            (mime-type (bluesky-post--mime-type file))
+            (kind (bluesky-post--media-kind mime-type)))
+       (unless kind
+         (user-error "Unsupported media type: %s" mime-type))
+       (list file
+             (read-string
+              (if (eq kind 'image) "Alt text: " "Video alt text: ")))))
    bluesky-post-mode)
+  (when bluesky-post-edit-post
+    (user-error "Cannot change media when editing a post"))
   (let* ((file (expand-file-name file))
          (mime-type (bluesky-post--mime-type file))
          (kind (bluesky-post--media-kind mime-type)))
@@ -378,6 +505,8 @@ Use \\<bluesky-post-mode-map>\\[bluesky-post-submit] to submit and
 (defun bluesky-post-clear-media ()
   "Remove all media attachments from the current post."
   (interactive nil bluesky-post-mode)
+  (when bluesky-post-edit-post
+    (user-error "Cannot change media when editing a post"))
   (setq bluesky-post-media nil)
   (force-mode-line-update)
   (message "Bluesky media cleared"))
@@ -559,6 +688,79 @@ Bluesky cannot represent as rich-text facets."
       (list :text text
             :facets (and facets (vconcat facets))))))
 
+(defun bluesky-post--link-facet-uri (facet)
+  "Return the link URI from FACET if it contains a link feature."
+  (cl-some (lambda (feature)
+             (when (equal (plist-get feature :$type)
+                          "app.bsky.richtext.facet#link")
+               (plist-get feature :uri)))
+           (append (plist-get facet :features) nil)))
+
+(defun bluesky-post--editable-text (record)
+  "Return editable text for post RECORD.
+Shortened link facets ending in an ellipsis are expanded back to their full
+URLs so plain-text facet detection preserves them when saving."
+  (let ((text (or (plist-get record :text) ""))
+        (facets (append (plist-get record :facets) nil)))
+    (if (not facets)
+        text
+      (condition-case nil
+          (let* ((bytes (encode-coding-string text 'utf-8))
+                 (len (length bytes))
+                 (links
+                  (sort
+                   (delq nil
+                         (mapcar
+                          (lambda (facet)
+                            (let* ((index (plist-get facet :index))
+                                   (start (plist-get index :byteStart))
+                                   (end (plist-get index :byteEnd))
+                                   (uri (bluesky-post--link-facet-uri facet)))
+                              (when (and (integerp start) (integerp end)
+                                         (stringp uri)
+                                         (<= 0 start end len))
+                                (list start end uri))))
+                          facets))
+                   (lambda (a b) (< (car a) (car b)))))
+                 (cursor 0)
+                 chunks)
+            (dolist (link links)
+              (pcase-let ((`(,start ,end ,uri) link))
+                (when (>= start cursor)
+                  (let ((slice (decode-coding-string
+                                (substring bytes start end) 'utf-8)))
+                    (when (or (string-suffix-p "..." slice)
+                              (string-suffix-p "…" slice))
+                      (push (substring bytes cursor start) chunks)
+                      (push (encode-coding-string uri 'utf-8) chunks)
+                      (setq cursor end))))))
+            (if chunks
+                (progn
+                  (push (substring bytes cursor) chunks)
+                  (decode-coding-string (apply #'concat (nreverse chunks)) 'utf-8))
+              text))
+        (error text)))))
+
+(defun bluesky-post--plist-remove (plist key)
+  "Return a shallow copy of PLIST without KEY and its value."
+  (let (result)
+    (while plist
+      (let ((k (pop plist))
+            (v (pop plist)))
+        (unless (eq k key)
+          (push k result)
+          (push v result))))
+    (nreverse result)))
+
+(defun bluesky-post--updated-record (original text facets)
+  "Return a copy of ORIGINAL post record with updated TEXT and FACETS.
+All other fields of ORIGINAL (`createdAt', `reply', `embed', `langs', `labels',
+and any unknown fields) are preserved verbatim."
+  (let ((updated (plist-put (copy-sequence original) :text text)))
+    (if (and facets (> (length facets) 0))
+        (plist-put updated :facets facets)
+      (bluesky-post--plist-remove updated :facets))))
+
 (defun bluesky-post--reply-ref (post)
   "Return the reply ref for replying to POST."
   (let* ((record (plist-get post :record))
@@ -605,7 +807,7 @@ Bluesky cannot represent as rich-text facets."
       ('image
        (list :$type "app.bsky.embed.images"
              :images (vconcat (cl-mapcar #'bluesky-post--uploaded-image
-                                          media blobs))))
+                                         media blobs))))
       ('video
        (bluesky-post--uploaded-video (car media) (car blobs))))))
 
@@ -684,6 +886,78 @@ threadgate allow rules.  ALLOW-EMBEDDING is passed through to postgate handling.
       (bluesky-post--create-threadgate-if-needed
        created host handle reply-policy allow-embedding))))
 
+(defun bluesky-post--api-error-code (err)
+  "Return the Bluesky API error code string from ERR, or nil."
+  (when (and (consp err)
+             (eq (car err) 'bluesky-api-error)
+             (listp (cadr err)))
+    (plist-get (cadr err) :error)))
+
+(defun bluesky-post--confirm-edit-future
+    (host handle uri expected-cid &optional attempt max-attempts interval)
+  "Return a future polling `app.bsky.feed.getPosts' until URI has EXPECTED-CID.
+HOST and HANDLE identify the authenticated account.  ATTEMPT counts polling
+iterations starting at 1, up to MAX-ATTEMPTS spaced by INTERVAL seconds.
+Resolves to a plist with `:confirmed' (t or nil) and `:cid'."
+  (let ((attempt (or attempt 1))
+        (max-attempts (max 1 (or max-attempts bluesky-post--edit-confirm-attempts)))
+        (interval (or interval bluesky-post--edit-confirm-interval)))
+    (futur-bind
+     (bluesky-conn-get-posts host handle (list uri))
+     (lambda (response)
+       (let* ((posts (append (plist-get response :posts) nil))
+              (matched (cl-find-if (lambda (post)
+                                     (equal (plist-get post :cid) expected-cid))
+                                   posts)))
+         (cond
+          (matched
+           (futur-done (list :confirmed t :cid expected-cid :post matched)))
+          ((< attempt max-attempts)
+           (futur-let* ((_ <- (futur-timeout interval)))
+             (bluesky-post--confirm-edit-future
+              host handle uri expected-cid (1+ attempt) max-attempts interval)))
+          (t
+           (futur-done (list :confirmed nil :cid expected-cid))))))
+     (lambda (_err)
+       (if (< attempt max-attempts)
+           (futur-let* ((_ <- (futur-timeout interval)))
+             (bluesky-post--confirm-edit-future
+              host handle uri expected-cid (1+ attempt) max-attempts interval))
+         (futur-done (list :confirmed nil :cid expected-cid)))))))
+
+(defun bluesky-post--submit-edit-future ()
+  "Return a future that edits the post in the current compose buffer."
+  (let* ((rich (bluesky-post--rich-text))
+         (text (plist-get rich :text))
+         (facets (plist-get rich :facets))
+         (post bluesky-post-edit-post)
+         (uri (plist-get post :uri))
+         (original-cid (plist-get post :cid))
+         (host bluesky-post-host)
+         (handle (plist-get bluesky-post-session :handle))
+         (max-attempts bluesky-post--edit-confirm-attempts)
+         (interval bluesky-post--edit-confirm-interval))
+    (futur-bind
+     (bluesky-conn-get-record host handle uri)
+     (lambda (current)
+       (let ((value (plist-get current :value)))
+         (if (or (not (equal (plist-get current :cid) original-cid))
+                 (not (listp value))
+                 (not (equal (plist-get value :$type) "app.bsky.feed.post")))
+             (futur-failed (list 'bluesky-post-edit-conflict))
+           (let ((updated (bluesky-post--updated-record value text facets)))
+             (futur-bind
+              (bluesky-conn-put-record host handle uri updated original-cid)
+              (lambda (put-result)
+                (if-let* ((new-cid (plist-get put-result :cid)))
+                    (bluesky-post--confirm-edit-future
+                     host handle uri new-cid 1 max-attempts interval)
+                  (futur-done (list :confirmed nil :cid nil))))
+              (lambda (err)
+                (if (equal "InvalidSwap" (bluesky-post--api-error-code err))
+                    (futur-failed (list 'bluesky-post-edit-conflict))
+                  (futur-failed err)))))))))))
+
 (cl-defun bluesky-post-submit-text
     (text &key host session (source-format 'plain) reply-to
           (reply-policy 'everyone) (allow-embedding t) media)
@@ -718,13 +992,62 @@ validated media plists in the same shape used by compose buffers."
     (insert text)
     (bluesky-post--submit-future)))
 
+(defun bluesky-post--submit-edit (text)
+  "Validate and submit edited TEXT for the current edit buffer."
+  (when-let* ((reason (bluesky-post-edit-ineligible-reason
+                       bluesky-post-edit-post bluesky-post-session)))
+    (user-error "%s" reason))
+  (when (and (string-blank-p text)
+             (not (bluesky-post--edit-has-embed-p bluesky-post-edit-post)))
+    (user-error "Cannot post empty text without media"))
+  (when (bluesky-post--over-limit-p text)
+    (bluesky-post--check-length text))
+  (when (and (equal text bluesky-post-edit-initial-text)
+             (eq bluesky-post-source-format 'plain))
+    (user-error "No changes to save"))
+  (unless (and bluesky-post-host bluesky-post-session)
+    (user-error "No Bluesky session for this compose buffer"))
+  (bluesky-post--warn-unsupported-formatting text bluesky-post-source-format)
+  (setq bluesky-post-submitting t)
+  (force-mode-line-update)
+  (let ((buffer (current-buffer))
+        (source-buffer bluesky-post-source-buffer))
+    (futur-bind
+     (bluesky-post--submit-edit-future)
+     (lambda (result)
+       (if (plist-get result :confirmed)
+           (message "Bluesky: post edited")
+         (display-warning
+          'bluesky-post
+          "Edit saved to PDS, but Bluesky AppView has not confirmed it yet (it may have been delayed or rejected)."
+          :warning)
+         (message "Bluesky: edit saved to PDS, but not yet confirmed by AppView"))
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (set-buffer-modified-p nil))
+         (kill-buffer buffer))
+       (bluesky-post--refresh-source-buffer source-buffer)
+       nil)
+     (lambda (err)
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (setq bluesky-post-submitting nil)
+           (force-mode-line-update)))
+       (message "Bluesky: edit failed: %s"
+                (if (fboundp 'bluesky--error-message)
+                    (bluesky--error-message err)
+                  (error-message-string err)))
+       nil))))
+
 (defun bluesky-post-submit ()
-  "Submit the current Bluesky post."
+  "Submit the current Bluesky post or edit."
   (interactive nil bluesky-post-mode)
   (let ((text (bluesky-post--content-string)))
     (cond
      (bluesky-post-submitting
       (user-error "Already submitting"))
+     (bluesky-post-edit-post
+      (bluesky-post--submit-edit text))
      ((and (string-blank-p text) (not bluesky-post-media))
       (user-error "Cannot post empty text without media"))
      ((bluesky-post--over-limit-p text)
@@ -766,9 +1089,39 @@ validated media plists in the same shape used by compose buffers."
   "Cancel the current Bluesky post."
   (interactive nil bluesky-post-mode)
   (unless (or (not (buffer-modified-p))
-              (yes-or-no-p "Discard this Bluesky post? "))
+              (yes-or-no-p (if bluesky-post-edit-post
+                               "Discard this Bluesky edit? "
+                             "Discard this Bluesky post? ")))
     (user-error "Canceled"))
   (kill-buffer (current-buffer)))
+
+(defun bluesky-post--stop-edit-timer ()
+  "Cancel the buffer-local edit countdown timer, if active."
+  (when (timerp bluesky-post--edit-timer)
+    (cancel-timer bluesky-post--edit-timer)
+    (setq bluesky-post--edit-timer nil)))
+
+(defun bluesky-post--start-edit-timer (buffer)
+  "Start a 1-second timer updating the edit countdown header in BUFFER."
+  (with-current-buffer buffer
+    (bluesky-post--stop-edit-timer)
+    (let (timer)
+      (setq timer
+            (run-with-timer
+             1 1
+             (lambda (buf)
+               (if (not (buffer-live-p buf))
+                   (when (timerp timer)
+                     (cancel-timer timer))
+                 (with-current-buffer buf
+                   (when (or (null bluesky-post-edit-post)
+                             (<= (bluesky-post-edit-time-remaining
+                                  bluesky-post-edit-post)
+                                 0))
+                     (bluesky-post--stop-edit-timer))
+                   (force-mode-line-update))))
+             buffer))
+      (setq bluesky-post--edit-timer timer))))
 
 (defun bluesky-post--reply-context (post)
   "Return short context text for POST."
@@ -811,6 +1164,33 @@ the post being replied to.  SOURCE-BUFFER is refreshed after a successful post."
         (erase-buffer)
         (bluesky-post--insert-context reply-to)
         (setq-local bluesky-post-content-start (copy-marker (point) nil)))
+      (set-buffer-modified-p nil)
+      (goto-char (point-max)))
+    (pop-to-buffer buffer)))
+
+;;;###autoload
+(cl-defun bluesky-post-edit (post &key host session source-buffer)
+  "Open a Bluesky compose buffer to edit POST.
+HOST and SESSION identify the account editing POST.  SOURCE-BUFFER is
+refreshed after a successful edit."
+  (when-let* ((reason (bluesky-post-edit-ineligible-reason post session)))
+    (user-error "%s" reason))
+  (let* ((record (plist-get post :record))
+         (initial-text (bluesky-post--editable-text record))
+         (buffer (generate-new-buffer "*Bluesky Edit*")))
+    (with-current-buffer buffer
+      (bluesky-post-mode)
+      (setq-local bluesky-post-host host)
+      (setq-local bluesky-post-session session)
+      (setq-local bluesky-post-source-buffer source-buffer)
+      (setq-local bluesky-post-edit-post post)
+      (setq-local bluesky-post-edit-initial-text initial-text)
+      (add-hook 'kill-buffer-hook #'bluesky-post--stop-edit-timer nil t)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (setq-local bluesky-post-content-start (copy-marker (point-min) nil))
+        (insert initial-text))
+      (bluesky-post--start-edit-timer buffer)
       (set-buffer-modified-p nil)
       (goto-char (point-max)))
     (pop-to-buffer buffer)))
