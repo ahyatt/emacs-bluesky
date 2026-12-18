@@ -174,7 +174,7 @@ In the rule review buffer (=*Bluesky Filter Review*=):
 ** Caching, backfilling, and saved feeds
 
 Evaluated verdicts are cached in memory and persisted to
-=bluesky-filter-cache-file= (defaulting to =bluesky-filter-cache.json= in
+=bluesky-filter-cache-file= (defaulting to =bluesky-filter-cache.eld= in
 =user-emacs-directory=, keyed by rule signature, post URI, and post CID; capped
 by =bluesky-filter-cache-max-entries=).  Use =M-x bluesky-filter-cache-clear=
 to clear the cache.  While loading a filtered page, =bluesky-filter= scans up to

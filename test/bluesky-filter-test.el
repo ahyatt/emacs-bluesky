@@ -24,7 +24,6 @@
 (require 'futur)
 (require 'llm)
 (require 'vui)
-(require 'json)
 (setq load-prefer-newer t)
 (require 'bluesky-filter)
 
@@ -41,7 +40,7 @@
          (orig-cache bluesky-filter--cache)
          (orig-loaded bluesky-filter--cache-loaded-file)
          (temp-dir (make-temp-file "bluesky-filter-cache-" t)))
-     (setq bluesky-filter-cache-file (expand-file-name "cache.json" temp-dir)
+     (setq bluesky-filter-cache-file (expand-file-name "cache.eld" temp-dir)
            bluesky-filter--cache nil
            bluesky-filter--cache-loaded-file nil)
      (unwind-protect
@@ -562,7 +561,7 @@
 ;;;; Persistent Verdict Cache
 
 (ert-deftest bluesky-filter-cache-cid-roundtrip-corrupt-pruning-errors-and-clear ()
-  (should (string-suffix-p "bluesky-filter-cache.json"
+  (should (string-suffix-p "bluesky-filter-cache.eld"
                            (eval (car (get 'bluesky-filter-cache-file 'standard-value)))))
   (bluesky-filter-test--with-temp-cache
     (let* ((sig "sig-1")
@@ -593,19 +592,17 @@
       (bluesky-filter--cache-put sig post-empty-cid verdict)
       (should-not (bluesky-filter--cache-get sig post-no-cid))
       (should-not (bluesky-filter--cache-get sig post-empty-cid))
-      ;; Save to JSON disk and reload in a fresh in-memory state
+      ;; Save as .eld sexps and reload in a fresh in-memory state
       (bluesky-filter--cache-save)
       (should (file-exists-p bluesky-filter-cache-file))
       (should (= (logand (file-modes bluesky-filter-cache-file) #o777) #o600))
       (with-temp-buffer
         (insert-file-contents bluesky-filter-cache-file)
-        (let ((parsed (json-parse-string (buffer-string)
-                                         :object-type 'plist
-                                         :array-type 'list
-                                         :false-object :false
-                                         :null-object nil)))
+        (goto-char (point-min))
+        (let ((parsed (dlet ((read-eval nil) (read-circle nil))
+                        (read (current-buffer)))))
           (should (= (length parsed) 1))
-          (should (equal (plist-get (car parsed) :stage) "decision"))))
+          (should (eq (plist-get (cdar parsed) :stage) 'decision))))
       (setq bluesky-filter--cache nil
             bluesky-filter--cache-loaded-file nil)
       (let ((reloaded (bluesky-filter--cache-get sig post-v1)))
@@ -613,7 +610,7 @@
         (should (equal (plist-get reloaded :summary) "ok"))
         (should (equal (plist-get reloaded :scores) '((q . 0.9) (kind . article)))))
       ;; Switching bluesky-filter-cache-file clears old in-memory entries
-      (let ((other-file (expand-file-name "other-cache.json"
+      (let ((other-file (expand-file-name "other-cache.eld"
                                           (file-name-directory bluesky-filter-cache-file))))
         (let ((bluesky-filter-cache-file other-file))
           (should-not (bluesky-filter--cache-get sig post-v1))
@@ -645,18 +642,18 @@
         (should (or (null bluesky-filter--cache)
                     (= (hash-table-count bluesky-filter--cache) 0))))))
 
-  ;; Corrupt / malformed JSON cache file recovery
+  ;; Corrupt / malformed sexp cache file recovery
   (bluesky-filter-test--with-temp-cache
     (with-temp-file bluesky-filter-cache-file
-      (insert "{not valid json"))
+      (insert "(not valid sexp"))
     (cl-letf (((symbol-function 'display-warning) #'ignore))
       (should (hash-table-p (bluesky-filter--ensure-cache)))
       (should (= (hash-table-count bluesky-filter--cache) 0)))
-    ;; Non-array JSON object is ignored gracefully
+    ;; Non-list sexp is ignored gracefully
     (setq bluesky-filter--cache nil
           bluesky-filter--cache-loaded-file nil)
     (with-temp-file bluesky-filter-cache-file
-      (insert "{\"a\": 1}\n"))
+      (insert "42\n"))
     (cl-letf (((symbol-function 'display-warning) #'ignore))
       (should (hash-table-p (bluesky-filter--ensure-cache)))
       (should (= (hash-table-count bluesky-filter--cache) 0)))
@@ -664,18 +661,18 @@
     (setq bluesky-filter--cache nil
           bluesky-filter--cache-loaded-file nil)
     (with-temp-file bluesky-filter-cache-file
-      (insert (json-serialize
-               (vector
-                (list :key "s\0at://bad-ts" :cid "c1" :passed t :stage "decision"
-                      :reason :null :summary "ok" :scores [] :timestamp "nope")
-                (list :key "s\0at://bad-sum" :cid "c2" :passed t :stage "decision"
-                      :reason :null :summary 123 :scores [] :timestamp 1.0)
-                (list :key "s\0at://bad-stage" :cid "c3" :passed t :stage "pre-filter"
-                      :reason :null :summary "ok" :scores [] :timestamp 1.0)
-                (list :key "s\0at://bad-pass" :cid "c4" :passed "yes" :stage "decision"
-                      :reason :null :summary "ok" :scores [] :timestamp 1.0)
-                (list :key "s\0at://good" :cid "c5" :passed :false :stage "decision"
-                      :reason "low" :summary "bad" :scores [] :timestamp 5.0)))))
+      (prin1
+       '(("s\0at://bad-ts" :cid "c1" :passed t :stage decision
+          :reason nil :summary "ok" :scores nil :timestamp "nope")
+         ("s\0at://bad-sum" :cid "c2" :passed t :stage decision
+          :reason nil :summary 123 :scores nil :timestamp 1.0)
+         ("s\0at://bad-stage" :cid "c3" :passed t :stage pre-filter
+          :reason nil :summary "ok" :scores nil :timestamp 1.0)
+         ("s\0at://bad-pass" :cid "c4" :passed "yes" :stage decision
+          :reason nil :summary "ok" :scores nil :timestamp 1.0)
+         ("s\0at://good" :cid "c5" :passed nil :stage decision
+          :reason "low" :summary "bad" :scores nil :timestamp 5.0))
+       (current-buffer)))
     (should (= (hash-table-count (bluesky-filter--ensure-cache)) 1))
     (let ((good (bluesky-filter--cache-get
                  "s" (bluesky-filter-test--make-post "at://good" :cid "c5"))))

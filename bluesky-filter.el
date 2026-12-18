@@ -68,7 +68,7 @@
   :group 'bluesky-filter)
 
 (defcustom bluesky-filter-cache-file
-  (locate-user-emacs-file "bluesky-filter-cache.json")
+  (locate-user-emacs-file "bluesky-filter-cache.eld")
   "File path for the persistent filter verdict cache.
 When nil, disk persistence is disabled."
   :type '(choice (const :tag "Disable disk cache" nil)
@@ -1009,93 +1009,27 @@ Returns a verdict plist (:passed BOOL :stage decision :reason REASON
   "Return cache key for RULE-SIG and post URI."
   (format "%s\0%s" rule-sig uri))
 
-(defun bluesky-filter--decode-cache-scores (raw-scores)
-  "Validate and decode RAW-SCORES from JSON cache.
-Returns (t . ALIST) when valid, or nil when malformed."
-  (when (listp raw-scores)
-    (let ((valid t)
-          decoded)
-      (dolist (item raw-scores)
-        (when valid
-          (if (not (consp item))
-              (setq valid nil)
-            (let* ((k (car item))
-                   (tail (cdr item))
-                   (has-pair (and (consp tail) (null (cdr tail))))
-                   (has-dotted (not (listp tail)))
-                   (v (cond (has-pair (car tail))
-                            (has-dotted tail)
-                            (t :invalid))))
-              (if (or (not (or has-pair has-dotted))
-                      (not (or (and (stringp k) (not (string-empty-p k)))
-                               (and (symbolp k) k (not (keywordp k)))))
-                      (not (or (null v)
-                               (bluesky-filter--finite-number-p v)
-                               (and (stringp v) (not (string-empty-p v)))
-                               (and (symbolp v)
-                                    (not (eq v :false))
-                                    (not (keywordp v))))))
-                  (setq valid nil)
-                (push (cons (if (symbolp k) k (intern k))
-                            (if (stringp v) (intern v) v))
-                      decoded))))))
-      (when valid
-        (cons t (nreverse decoded))))))
-
-(defun bluesky-filter--decode-cache-entry (raw-entry)
-  "Validate and decode RAW-ENTRY plist parsed from JSON cache.
-Returns (KEY . ENTRY-PLIST) when valid, or nil if malformed."
-  (when (bluesky-filter--plist-p raw-entry)
-    (let* ((key (plist-get raw-entry :key))
-           (cid (plist-get raw-entry :cid))
-           (has-passed (plist-member raw-entry :passed))
-           (raw-passed (plist-get raw-entry :passed))
-           (stage (plist-get raw-entry :stage))
-           (ts (plist-get raw-entry :timestamp))
-           (reason (plist-get raw-entry :reason))
-           (summary (plist-get raw-entry :summary))
-           (decoded-scores (bluesky-filter--decode-cache-scores
-                            (plist-get raw-entry :scores))))
-      (when (and (stringp key)
-                 (not (string-empty-p key))
-                 (bluesky-filter--non-empty-string-p cid)
-                 has-passed
-                 (or (eq raw-passed t) (eq raw-passed :false))
-                 (equal stage "decision")
-                 (bluesky-filter--finite-number-p ts)
-                 (or (null reason) (stringp reason))
-                 (or (null summary) (stringp summary))
-                 decoded-scores)
-        (cons key
-              (list :cid cid
-                    :passed (eq raw-passed t)
-                    :stage 'decision
-                    :reason reason
-                    :summary summary
-                    :scores (cdr decoded-scores)
-                    :timestamp (float ts)))))))
-
-(defun bluesky-filter--encode-cache-entry (key val)
-  "Convert cache entry KEY and VAL plist into a JSON-serializable plist."
-  (let ((scores (plist-get val :scores)))
-    (list :key key
-          :cid (plist-get val :cid)
-          :passed (if (plist-get val :passed) t :false)
-          :stage "decision"
-          :reason (or (plist-get val :reason) :null)
-          :summary (or (plist-get val :summary) :null)
-          :scores (vconcat
-                   (mapcar (lambda (pair)
-                             (let ((k (car pair))
-                                   (v (cdr pair)))
-                               (vector (if (symbolp k) (symbol-name k) k)
-                                       (cond
-                                        ((null v) :null)
-                                        ((symbolp v) (symbol-name v))
-                                        ((bluesky-filter--finite-number-p v) v)
-                                        (t :null)))))
-                           scores))
-          :timestamp (float (or (plist-get val :timestamp) 0.0)))))
+(defun bluesky-filter--valid-cache-entry-p (entry)
+  "Return non-nil when ENTRY is a valid persisted (KEY . PLIST) cache entry."
+  (when (and (consp entry)
+             (stringp (car entry))
+             (not (string-empty-p (car entry)))
+             (bluesky-filter--plist-p (cdr entry)))
+    (let* ((val (cdr entry))
+           (cid (plist-get val :cid))
+           (passed (plist-get val :passed))
+           (stage (plist-get val :stage))
+           (ts (plist-get val :timestamp))
+           (reason (plist-get val :reason))
+           (summary (plist-get val :summary))
+           (scores (plist-get val :scores)))
+      (and (bluesky-filter--non-empty-string-p cid)
+           (booleanp passed)
+           (eq stage 'decision)
+           (bluesky-filter--finite-number-p ts)
+           (or (null reason) (stringp reason))
+           (or (null summary) (stringp summary))
+           (listp scores)))))
 
 (defun bluesky-filter--ensure-cache ()
   "Ensure `bluesky-filter--cache' is initialized and loaded if configured."
@@ -1121,23 +1055,19 @@ Returns (KEY . ENTRY-PLIST) when valid, or nil if malformed."
                 (with-temp-buffer
                   (insert-file-contents bluesky-filter-cache-file)
                   (when (> (buffer-size) 0)
-                    (let ((data (json-parse-string
-                                 (buffer-string)
-                                 :object-type 'plist
-                                 :array-type 'list
-                                 :false-object :false
-                                 :null-object nil)))
-                      (if (or (not (listp data))
-                              (and (consp data) (keywordp (car data))))
+                    (goto-char (point-min))
+                    (let ((data (dlet ((read-eval nil)
+                                       (read-circle nil))
+                                  (read (current-buffer)))))
+                      (if (not (proper-list-p data))
                           (display-warning
                            'bluesky-filter
-                           (format "Ignoring corrupt filter cache %s: expected JSON array"
+                           (format "Ignoring corrupt filter cache %s: expected list"
                                    bluesky-filter-cache-file)
                            :warning)
-                        (dolist (raw-entry data)
-                          (when-let* ((decoded (bluesky-filter--decode-cache-entry
-                                                raw-entry)))
-                            (puthash (car decoded) (cdr decoded)
+                        (dolist (entry data)
+                          (when (bluesky-filter--valid-cache-entry-p entry)
+                            (puthash (car entry) (cdr entry)
                                      bluesky-filter--cache))))))))
             (error
              (display-warning
@@ -1184,7 +1114,7 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
                  table)))))
 
 (defun bluesky-filter--cache-save ()
-  "Prune and atomically persist `bluesky-filter--cache' as JSON to disk."
+  "Prune and atomically persist `bluesky-filter--cache' as sexps to disk."
   (when (and bluesky-filter-cache-file
              (hash-table-p bluesky-filter--cache))
     (let ((max-entries (max 0 (or bluesky-filter-cache-max-entries 5000)))
@@ -1208,15 +1138,12 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
         (clrhash bluesky-filter--cache)
         (dolist (entry entries)
           (puthash (car entry) (cdr entry) bluesky-filter--cache)))
-      (let* ((payload (json-serialize
-                       (vconcat
-                        (mapcar (lambda (entry)
-                                  (bluesky-filter--encode-cache-entry
-                                   (car entry) (cdr entry)))
-                                entries))))
-             (target (expand-file-name bluesky-filter-cache-file))
+      (let* ((target (expand-file-name bluesky-filter-cache-file))
              (dir (file-name-directory target))
              (coding-system-for-write 'utf-8-unix)
+             (print-length nil)
+             (print-level nil)
+             (print-circle nil)
              tmp)
         (unless (file-directory-p dir)
           (with-file-modes #o700
@@ -1226,7 +1153,8 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
           (unwind-protect
               (progn
                 (with-temp-file tmp
-                  (insert payload "\n"))
+                  (prin1 entries (current-buffer))
+                  (insert "\n"))
                 (set-file-modes tmp #o600)
                 (rename-file tmp target t))
             (when (and tmp (file-exists-p tmp))
