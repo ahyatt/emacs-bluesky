@@ -136,28 +136,34 @@
      (or (plist-get post :embed)
          (plist-get record :embed)))))
 
-(defun bluesky-model--collect-embed-unhydrated-uris (embed uris)
-  "Push post URIs inside EMBED needing embed hydration onto URIS."
+(defun bluesky-model--collect-embed-unhydrated-uris (embed uris &optional visited)
+  "Push post URIs inside EMBED needing embed hydration onto URIS.
+VISITED tracks active ancestor post URIs to avoid cycles."
   (when embed
     (when-let* ((media (plist-get embed :media)))
-      (setq uris (bluesky-model--collect-embed-unhydrated-uris media uris)))
+      (setq uris (bluesky-model--collect-embed-unhydrated-uris
+                  media uris visited)))
     (when-let* ((record (bluesky-model-embedded-record-unwrap
                          (plist-get embed :record))))
       (when (and (plist-get record :author)
                  (or (plist-get record :value)
                      (plist-get record :record)))
         (setq uris (bluesky-model--collect-unhydrated-embed-uris
-                    record uris)))))
+                    record uris visited)))))
   uris)
 
-(defun bluesky-model--collect-unhydrated-embed-uris (post uris)
-  "Push post URIs inside POST needing embed hydration onto URIS."
+(defun bluesky-model--collect-unhydrated-embed-uris (post uris &optional visited)
+  "Push post URIs inside POST needing embed hydration onto URIS.
+VISITED tracks active ancestor post URIs to avoid cycles."
   (when post
-    (if-let* ((view-embed (bluesky-model-post-view-embed post)))
-        (setq uris (bluesky-model--collect-embed-unhydrated-uris
-                    view-embed uris))
-      (when-let* ((uri (plist-get post :uri)))
-        (when (and (bluesky-model-post-uri-p uri)
+    (let* ((uri (plist-get post :uri))
+           (next-visited (if uri (cons uri visited) visited)))
+      (if-let* ((view-embed (bluesky-model-post-view-embed post)))
+          (setq uris (bluesky-model--collect-embed-unhydrated-uris
+                      view-embed uris next-visited))
+        (when (and uri
+                   (not (member uri visited))
+                   (bluesky-model-post-uri-p uri)
                    (bluesky-model-post-raw-embed post))
           (push uri uris)))))
   uris)
@@ -169,61 +175,78 @@
       (setq uris (bluesky-model--collect-unhydrated-embed-uris post uris)))
     (seq-uniq (nreverse uris) #'equal)))
 
-(defun bluesky-model--apply-hydrated-embed-to-embed (embed posts-by-uri)
-  "Return EMBED with any nested posts hydrated from POSTS-BY-URI."
+(defun bluesky-model--apply-hydrated-embed-to-embed
+    (embed posts-by-uri &optional visited)
+  "Return EMBED with any nested posts hydrated from POSTS-BY-URI.
+VISITED tracks active ancestor post URIs to avoid cycles."
   (when embed
     (let ((updated (copy-sequence embed)))
       (when-let* ((media (plist-get embed :media)))
         (setq updated
               (plist-put updated :media
                          (bluesky-model--apply-hydrated-embed-to-embed
-                          media posts-by-uri))))
+                          media posts-by-uri visited))))
       (when-let* ((record (plist-get embed :record)))
         (setq updated
               (plist-put updated :record
                          (bluesky-model--apply-hydrated-embed-to-record
-                          record posts-by-uri))))
+                          record posts-by-uri visited))))
       updated)))
 
-(defun bluesky-model--apply-hydrated-embed-to-record (record posts-by-uri)
-  "Return embedded RECORD hydrated from POSTS-BY-URI."
+(defun bluesky-model--apply-hydrated-embed-to-record
+    (record posts-by-uri &optional visited)
+  "Return embedded RECORD hydrated from POSTS-BY-URI.
+VISITED tracks active ancestor post URIs to avoid cycles."
   (cond
    ((bluesky-model-embedded-record-wrapper-p record)
     (plist-put (copy-sequence record)
                :record
                (bluesky-model--apply-hydrated-embed-to-record
-                (plist-get record :record) posts-by-uri)))
+                (plist-get record :record) posts-by-uri visited)))
    ((and (plist-get record :author)
          (or (plist-get record :value)
              (plist-get record :record)))
-    (bluesky-model-apply-hydrated-embeds record posts-by-uri))
+    (bluesky-model--apply-hydrated-embeds record posts-by-uri visited))
    (t record)))
 
-(defun bluesky-model-apply-hydrated-embeds (post posts-by-uri)
-  "Return POST with unhydrated embeds populated from POSTS-BY-URI."
+(defun bluesky-model--apply-hydrated-embeds (post posts-by-uri visited)
+  "Return POST with unhydrated embeds populated from POSTS-BY-URI.
+VISITED tracks active ancestor post URIs to avoid cycles."
   (when post
-    (let ((view-embed (bluesky-model-post-view-embed post)))
+    (let* ((uri (plist-get post :uri))
+           (next-visited (if uri (cons uri visited) visited))
+           (view-embed (bluesky-model-post-view-embed post)))
       (if view-embed
           (let ((updated (copy-sequence post)))
             (if (plist-get updated :embed)
                 (plist-put updated :embed
                            (bluesky-model--apply-hydrated-embed-to-embed
-                            (plist-get updated :embed) posts-by-uri))
+                            (plist-get updated :embed)
+                            posts-by-uri next-visited))
               (plist-put updated :embeds
                          (vconcat
                           (mapcar (lambda (embed)
                                     (bluesky-model--apply-hydrated-embed-to-embed
-                                     embed posts-by-uri))
+                                     embed posts-by-uri next-visited))
                                   (append (plist-get updated :embeds) nil))))))
-        (let* ((uri (plist-get post :uri))
-               (hydrated (and uri (gethash uri posts-by-uri)))
-               (hydrated-embed (and hydrated (plist-get hydrated :embed))))
+        (let* ((hydrated (and uri
+                              (not (member uri visited))
+                              (gethash uri posts-by-uri)))
+               (hydrated-embed (and hydrated
+                                    (bluesky-model-post-view-embed hydrated))))
           (if (and hydrated-embed (bluesky-model-post-raw-embed post))
-              (let ((updated (copy-sequence post)))
+              (let ((resolved-embed
+                     (bluesky-model--apply-hydrated-embed-to-embed
+                      hydrated-embed posts-by-uri next-visited))
+                    (updated (copy-sequence post)))
                 (if (plist-get updated :value)
-                    (plist-put updated :embeds (vector hydrated-embed))
-                  (plist-put updated :embed hydrated-embed)))
+                    (plist-put updated :embeds (vector resolved-embed))
+                  (plist-put updated :embed resolved-embed)))
             post))))))
+
+(defun bluesky-model-apply-hydrated-embeds (post posts-by-uri)
+  "Return POST with unhydrated embeds populated from POSTS-BY-URI."
+  (bluesky-model--apply-hydrated-embeds post posts-by-uri nil))
 
 (defun bluesky-model--collect-thread-unhydrated-embed-uris
     (thread uris include-parent include-replies)
