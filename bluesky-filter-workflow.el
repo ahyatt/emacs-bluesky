@@ -264,12 +264,9 @@ single-element list containing FALLBACK when empty."
                       (uri (if (stringp raw-uri)
                                (bluesky-filter-workflow--cap-string raw-uri 300)
                              ""))
-                      (raw-name (plist-get gen :displayName))
-                      (name (if (stringp raw-name)
-                                (bluesky-filter-workflow--cap-string
-                                 (bluesky-filter--sanitize-single-line raw-name)
-                                 120 t)
-                              ""))
+                      (name (or (bluesky-filter-workflow--sanitize-text
+                                 (plist-get gen :displayName) 120 t)
+                                ""))
                       (desc (or (bluesky-filter-workflow--sanitize-text
                                  (plist-get gen :description) 200 t)
                                 ""))
@@ -283,14 +280,13 @@ single-element list containing FALLBACK when empty."
     (decode-coding-string (json-serialize (vconcat items)) 'utf-8)))
 
 (defun bluesky-filter-workflow--candidate-source-from-uri (uri candidates)
-  "Build a `:feed' source plist for URI matched against CANDIDATES."
-  (let* ((gen (seq-find (lambda (c) (equal (plist-get c :uri) uri))
-                        candidates))
-         (title (and gen
-                     (bluesky-filter-workflow--non-empty-string
-                      (plist-get gen :displayName)))))
-    (append (list :type 'feed :uri uri)
-            (when title (list :title title)))))
+  "Build a `:feed' source plist for URI matched against CANDIDATES, or nil."
+  (when-let* ((gen (seq-find (lambda (c) (equal (plist-get c :uri) uri))
+                             candidates)))
+    (let ((title (bluesky-filter-workflow--non-empty-string
+                  (plist-get gen :displayName))))
+      (append (list :type 'feed :uri uri)
+              (when title (list :title title))))))
 
 (defun bluesky-filter-workflow--probe-candidates
     (host handle candidate-sources fallback-source rationale candidates)
@@ -393,19 +389,20 @@ Returns a `futur' resolving to `(:sources SOURCES :rationale RATIONALE)'."
                      (plist-get selection :rationale) 600 t)
                     fallback-rationale))
                (raw-uris (plist-get selection :selected_uris))
+               (uris (unless use-fallback
+                       (seq-take
+                        (seq-uniq
+                         (delq nil
+                               (mapcar #'bluesky-filter-workflow--non-empty-string
+                                       (when (listp raw-uris) raw-uris))))
+                        3)))
                (candidate-sources
-                (unless use-fallback
-                  (delq
-                   nil
-                   (mapcar
-                    (lambda (u)
-                      (when-let* ((uri (bluesky-filter-workflow--non-empty-string u)))
-                        (when (seq-some
-                               (lambda (c) (equal (plist-get c :uri) uri))
-                               candidates)
-                          (bluesky-filter-workflow--candidate-source-from-uri
-                           uri candidates))))
-                    (seq-take (when (listp raw-uris) raw-uris) 3))))))
+                (delq nil
+                      (mapcar
+                       (lambda (uri)
+                         (bluesky-filter-workflow--candidate-source-from-uri
+                          uri candidates))
+                       uris))))
           (futur-done (list :sources candidate-sources
                             :rationale sel-rationale)))))))
 
@@ -526,6 +523,12 @@ Caps the normalized slug at 48 characters and rejects \"nil\"."
   "Clamp numeric VALUE to [MIN-VAL, MAX-VAL]."
   (min (float max-val) (max (float min-val) (float value))))
 
+(defun bluesky-filter-workflow--optional-confidence (plist key)
+  "Coerce and clamp optional confidence KEY in PLIST to [0.0, 1.0], or nil."
+  (when-let* ((num (bluesky-filter-workflow--coerce-number
+                    (plist-get plist key))))
+    (bluesky-filter-workflow--clamp num 0.0 1.0)))
+
 (defun bluesky-filter-workflow--normalize-question (raw index seen-names)
   "Normalize JSON question plist RAW at INDEX into a declarative question plist.
 SEEN-NAMES tracks already used question name symbols.  Returns nil when a
@@ -552,14 +555,10 @@ choice question has neither allow-choices nor reject-choices."
               (false-desc (or (bluesky-filter-workflow--sanitize-text
                                (plist-get raw :false_description) 600 t)
                               "Does not match the criterion"))
-              (raw-min (bluesky-filter-workflow--coerce-number
-                        (plist-get raw :min_confidence)))
-              (raw-max (bluesky-filter-workflow--coerce-number
-                        (plist-get raw :max_confidence)))
-              (min-conf (when raw-min
-                          (bluesky-filter-workflow--clamp raw-min 0.0 1.0)))
-              (max-conf (when raw-max
-                          (bluesky-filter-workflow--clamp raw-max 0.0 1.0))))
+              (min-conf (bluesky-filter-workflow--optional-confidence
+                         raw :min_confidence))
+              (max-conf (bluesky-filter-workflow--optional-confidence
+                         raw :max_confidence)))
          (when (and min-conf max-conf (> min-conf max-conf))
            (setq max-conf nil))
          (when (and (null min-conf) (null max-conf))
@@ -586,16 +585,14 @@ choice question has neither allow-choices nor reject-choices."
                             (plist-get raw :min_score)))
                 (raw-max-s (bluesky-filter-workflow--coerce-number
                             (plist-get raw :max_score)))
-                (raw-min-c (bluesky-filter-workflow--coerce-number
-                            (plist-get raw :min_confidence)))
                 (min-score (when raw-min-s
                              (bluesky-filter-workflow--clamp
                               raw-min-s 0.0 max-index)))
                 (max-score (when raw-max-s
                              (bluesky-filter-workflow--clamp
                               raw-max-s 0.0 max-index)))
-                (min-conf (when raw-min-c
-                            (bluesky-filter-workflow--clamp raw-min-c 0.0 1.0))))
+                (min-conf (bluesky-filter-workflow--optional-confidence
+                           raw :min_confidence)))
            (when (and min-score max-score (> min-score max-score))
              (setq max-score nil))
            (when (and (null min-score) (null max-score))
@@ -644,10 +641,8 @@ choice question has neither allow-choices nor reject-choices."
                 (reject (seq-filter
                          (lambda (sym) (not (memq sym allow)))
                          (seq-uniq (funcall to-syms (plist-get raw :reject_choices)))))
-                (raw-min-c (bluesky-filter-workflow--coerce-number
-                            (plist-get raw :min_confidence)))
-                (min-conf (when raw-min-c
-                            (bluesky-filter-workflow--clamp raw-min-c 0.0 1.0))))
+                (min-conf (bluesky-filter-workflow--optional-confidence
+                           raw :min_confidence)))
            (when (or allow reject)
              (append (list :name qname
                            :type 'choice
@@ -982,7 +977,7 @@ PASSED-P controls badge and rejection reason formatting."
           (insert (propertize (format "    Scores: %s\n" summary)
                               'face 'bluesky-muted)))
       (insert (propertize
-               (if (and summary (not (equal summary reason)))
+               (if (and summary (not (string-search summary reason)))
                    (format "    Reason: %s  (%s)\n" reason summary)
                  (format "    Reason: %s\n" reason))
                'face 'bluesky-muted)))))
@@ -1014,29 +1009,22 @@ PASSED-P controls badge and rejection reason formatting."
                      (format "Bluesky Filter Review: %s\n\n" name)
                    "Bluesky Filter Review\n\n")
                  'face 'bluesky-heading))
-        (if spec
-            (progn
-              (bluesky-filter-review--insert-button
-               "[Save (s)]" #'bluesky-filter-review-save)
-              (insert "  ")
-              (bluesky-filter-review--insert-button
-               "[Copy snippet (c)]" #'bluesky-filter-review-copy-snippet)
-              (insert "  ")
-              (bluesky-filter-review--insert-button
-               "[Open feed (o)]" #'bluesky-filter-review-open-feed)
-              (insert "  ")
-              (bluesky-filter-review--insert-button
-               "[Revise prompt & retry (r)]" #'bluesky-filter-review-revise)
-              (insert "  ")
-              (bluesky-filter-review--insert-button
-               "[Quit (q)]" #'quit-window)
-              (insert "\n\n"))
+        (when (and spec (null status))
           (bluesky-filter-review--insert-button
-           "[Revise prompt & retry (r)]" #'bluesky-filter-review-revise)
+           "[Save (s)]" #'bluesky-filter-review-save)
           (insert "  ")
           (bluesky-filter-review--insert-button
-           "[Quit (q)]" #'quit-window)
-          (insert "\n\n"))
+           "[Copy snippet (c)]" #'bluesky-filter-review-copy-snippet)
+          (insert "  ")
+          (bluesky-filter-review--insert-button
+           "[Open feed (o)]" #'bluesky-filter-review-open-feed)
+          (insert "  "))
+        (bluesky-filter-review--insert-button
+         "[Revise prompt & retry (r)]" #'bluesky-filter-review-revise)
+        (insert "  ")
+        (bluesky-filter-review--insert-button
+         "[Quit (q)]" #'quit-window)
+        (insert "\n\n")
         (insert (propertize "Prompt: " 'face 'bold)
                 description
                 "\n")
@@ -1127,7 +1115,8 @@ Returns a `futur' that settles to nil once the review buffer is updated."
                       :request-id req-id
                       :status "Discovering candidate base feeds...")))
     (with-current-buffer buffer
-      (bluesky-filter-review-mode))
+      (unless (derived-mode-p 'bluesky-filter-review-mode)
+        (bluesky-filter-review-mode)))
     (bluesky-filter-review--render buffer state)
     (pop-to-buffer buffer)
     (cl-labels
@@ -1145,34 +1134,38 @@ Returns a `futur' that settles to nil once the review buffer is updated."
         (bluesky-filter-workflow-discover-source
          host handle description resolved-chat)
         (lambda (discovery)
-          (let ((source (plist-get discovery :source))
-                (source-rationale (plist-get discovery :rationale))
-                (sample-posts (plist-get discovery :sample-posts)))
-            (update (list :source source
-                          :source-rationale source-rationale
-                          :status "Generating decision rules..."))
-            (futur-bind
-             (bluesky-filter-workflow--compile-rules-from-samples
-              source description sample-posts resolved-chat)
-             (lambda (compiled)
-               (let* ((name (plist-get compiled :name))
-                      (rule-rationale (plist-get compiled :rationale))
-                      (spec (plist-get compiled :spec))
-                      (count (length sample-posts)))
-                 (update (list :name name
-                               :rule-rationale rule-rationale
-                               :spec spec
-                               :status (format "Evaluating %d sample %s..."
-                                               count
-                                               (if (= count 1) "post" "posts"))))
-                 (futur-bind
-                  (bluesky-filter-evaluate-posts
-                   spec sample-posts resolved-decision)
-                  (lambda (evaluated)
-                    (update (list :evaluated evaluated
-                                  :status nil
-                                  :error nil))
-                    nil))))))))
+          (if (not (active-p))
+              (futur-done nil)
+            (let ((source (plist-get discovery :source))
+                  (source-rationale (plist-get discovery :rationale))
+                  (sample-posts (plist-get discovery :sample-posts)))
+              (update (list :source source
+                            :source-rationale source-rationale
+                            :status "Generating decision rules..."))
+              (futur-bind
+               (bluesky-filter-workflow--compile-rules-from-samples
+                source description sample-posts resolved-chat)
+               (lambda (compiled)
+                 (if (not (active-p))
+                     (futur-done nil)
+                   (let* ((name (plist-get compiled :name))
+                          (rule-rationale (plist-get compiled :rationale))
+                          (spec (plist-get compiled :spec))
+                          (count (length sample-posts)))
+                     (update (list :name name
+                                   :rule-rationale rule-rationale
+                                   :spec spec
+                                   :status (format "Evaluating %d sample %s..."
+                                                   count
+                                                   (if (= count 1) "post" "posts"))))
+                     (futur-bind
+                      (bluesky-filter-evaluate-posts
+                       spec sample-posts resolved-decision)
+                      (lambda (evaluated)
+                        (update (list :evaluated evaluated
+                                      :status nil
+                                      :error nil))
+                        nil))))))))))
        #'identity
        (lambda (err)
          (when (active-p)

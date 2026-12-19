@@ -235,15 +235,13 @@ Signals a `user-error' with configuration instructions otherwise."
         (format "bool question %S" name))
        (let* ((true-desc (or (plist-get question :true-description) "Yes"))
               (false-desc (or (plist-get question :false-description) "No"))
-              (has-min (plist-member question :min-confidence))
-              (has-max (plist-member question :max-confidence))
               (raw-min (plist-get question :min-confidence))
               (raw-max (plist-get question :max-confidence))
-              (min-conf (when (and has-min raw-min)
+              (min-conf (when raw-min
                           (bluesky-filter--validate-confidence
                            :min-confidence raw-min
                            (format "Question %S" name))))
-              (max-conf (when (and has-max raw-max)
+              (max-conf (when raw-max
                           (bluesky-filter--validate-confidence
                            :max-confidence raw-max
                            (format "Question %S" name)))))
@@ -278,12 +276,14 @@ Signals a `user-error' with configuration instructions otherwise."
                        name))
          (let ((max-index (float (1- (length scale)))))
            (when min-score
-             (unless (and (numberp min-score) (<= 0.0 min-score max-index))
+             (unless (and (bluesky-filter--finite-number-p min-score)
+                          (<= 0.0 min-score max-index))
                (user-error "Question %S :min-score must be between 0 and %g, got %S"
                            name max-index min-score))
              (setq min-score (float min-score)))
            (when max-score
-             (unless (and (numberp max-score) (<= 0.0 max-score max-index))
+             (unless (and (bluesky-filter--finite-number-p max-score)
+                          (<= 0.0 max-score max-index))
                (user-error "Question %S :max-score must be between 0 and %g, got %S"
                            name max-index max-score))
              (setq max-score (float max-score)))
@@ -479,6 +479,9 @@ whenever `:questions' or `:combinator' changes."
          (is-repost (if (plist-get post :bluesky-filter-repost) "yes" "no"))
          parts)
     (push (format "Author: %s" author-label) parts)
+    (push (format "Metadata: likes=%d, reposts=%d, replies=%d, reply=%s, repost=%s"
+                  likes reposts replies is-reply is-repost)
+          parts)
     (unless (string-empty-p text)
       (push (bluesky-filter--format-multiline-field "Text" text) parts))
     (when external
@@ -512,9 +515,6 @@ whenever `:questions' or `:combinator' changes."
         (push (bluesky-filter--format-multiline-field
                (format "Quoted (%s)" qauthor) qtext)
               parts)))
-    (push (format "Metadata: likes=%d, reposts=%d, replies=%d, reply=%s, repost=%s"
-                  likes reposts replies is-reply is-repost)
-          parts)
     (let ((serialized (string-join (nreverse parts) "\n")))
       (if (> (length serialized) bluesky-filter--max-post-state-length)
           (concat (substring serialized
@@ -561,129 +561,105 @@ whenever `:questions' or `:combinator' changes."
 Returns a plist (:passed BOOL :reason REASON :summary STR :score VAL)."
   (let ((name (plist-get q :name))
         (type (plist-get q :type)))
-    (if (null decision)
-        (list :passed nil
-              :reason (format "%s: missing decision" name)
-              :summary (format "%s=missing" name)
-              :score nil)
-      (pcase type
-        ('bool
-         (if (not (llm-decision-bool-p decision))
-             (list :passed nil
-                   :reason (format "%s: invalid decision type" name)
-                   :summary (format "%s=invalid" name)
-                   :score nil)
-           (let ((raw-conf (llm-decision-bool-confidence decision)))
-             (if (not (and (bluesky-filter--finite-number-p raw-conf)
-                           (<= 0.0 raw-conf 1.0)))
-                 (list :passed nil
-                       :reason (format "%s: invalid confidence %S" name raw-conf)
-                       :summary (format "%s=invalid" name)
-                       :score nil)
-               (let* ((conf (float raw-conf))
-                      (min-c (plist-get q :min-confidence))
-                      (max-c (plist-get q :max-confidence))
-                      (_ (when (and (null min-c) (null max-c))
-                           (setq min-c 0.7)))
-                      (reason (cond
-                               ((and min-c (< conf min-c))
-                                (format "%s=%.2f (< %.2f)" name conf min-c))
-                               ((and max-c (> conf max-c))
-                                (format "%s=%.2f (> %.2f)" name conf max-c)))))
-                 (list :passed (null reason)
-                       :reason reason
-                       :summary (format "%s=%.2f" name conf)
-                       :score conf))))))
-        ('score
-         (if (not (llm-decision-score-p decision))
-             (list :passed nil
-                   :reason (format "%s: invalid decision type" name)
-                   :summary (format "%s=invalid" name)
-                   :score nil)
-           (let ((raw-score (llm-decision-score-score decision))
-                 (raw-conf (llm-decision-score-confidence decision))
-                 (max-index (1- (length (plist-get q :scale)))))
-             (cond
-              ((not (and (bluesky-filter--finite-number-p raw-conf)
-                         (<= 0.0 raw-conf 1.0)))
-               (list :passed nil
-                     :reason (format "%s: invalid confidence %S" name raw-conf)
-                     :summary (format "%s=invalid" name)
-                     :score nil))
-              ((not (and (bluesky-filter--finite-number-p raw-score)
-                         (<= 0.0 raw-score max-index)))
-               (list :passed nil
-                     :reason (format "%s: invalid score %S" name raw-score)
-                     :summary (format "%s=invalid" name)
-                     :score nil))
-              (t
-               (let* ((score (float raw-score))
-                      (conf (float raw-conf))
-                      (min-s (plist-get q :min-score))
-                      (max-s (plist-get q :max-score))
-                      (min-c (plist-get q :min-confidence))
-                      (score-str (bluesky-filter--format-number score))
-                      (reason (cond
-                               ((and min-c (< conf min-c))
-                                (format "%s confidence=%.2f (< %.2f)"
-                                        name conf min-c))
-                               ((and min-s (< score min-s))
-                                (format "%s=%s/%d (< %s)"
-                                        name score-str max-index
-                                        (bluesky-filter--format-number min-s)))
-                               ((and max-s (> score max-s))
-                                (format "%s=%s/%d (> %s)"
-                                        name score-str max-index
-                                        (bluesky-filter--format-number max-s))))))
-                 (list :passed (null reason)
-                       :reason reason
-                       :summary (format "%s=%s/%d" name score-str max-index)
-                       :score score)))))))
-        ('choice
-         (if (not (llm-decision-choice-p decision))
-             (list :passed nil
-                   :reason (format "%s: invalid decision type" name)
-                   :summary (format "%s=invalid" name)
-                   :score nil)
-           (let ((choice (llm-decision-choice-choice decision))
-                 (raw-conf (llm-decision-choice-confidence decision))
-                 (valid-choice-keys (mapcar #'car (plist-get q :choices))))
-             (cond
-              ((not (and (bluesky-filter--finite-number-p raw-conf)
-                         (<= 0.0 raw-conf 1.0)))
-               (list :passed nil
-                     :reason (format "%s: invalid confidence %S" name raw-conf)
-                     :summary (format "%s=invalid" name)
-                     :score nil))
-              ((not (and (symbolp choice) choice (memq choice valid-choice-keys)))
-               (list :passed nil
-                     :reason (format "%s: unknown choice %S" name choice)
-                     :summary (format "%s=invalid" name)
-                     :score nil))
-              (t
-               (let* ((conf (float raw-conf))
-                      (allow (plist-get q :allow-choices))
-                      (reject (plist-get q :reject-choices))
-                      (min-c (plist-get q :min-confidence))
-                      (reason (cond
-                               ((and min-c (< conf min-c))
-                                (format "%s=%s conf=%.2f (< %.2f)"
-                                        name choice conf min-c))
-                               ((and allow (not (memq choice allow)))
-                                (format "%s=%s (not in %s)"
-                                        name choice
-                                        (mapconcat #'symbol-name allow "/")))
-                               ((and reject (memq choice reject))
-                                (format "%s=%s (rejected)" name choice)))))
-                 (list :passed (null reason)
-                       :reason reason
-                       :summary (format "%s=%s (%.2f)" name choice conf)
-                       :score choice)))))))
-        (_
-         (list :passed nil
-               :reason (format "%s: unsupported question type %S" name type)
-               :summary (format "%s=error" name)
-               :score nil))))))
+    (cl-labels
+        ((fail (reason &optional summary-suffix)
+           (list :passed nil
+                 :reason (format "%s: %s" name reason)
+                 :summary (format "%s=%s" name (or summary-suffix "invalid"))
+                 :score nil))
+         (valid-conf-p (val)
+           (and (bluesky-filter--finite-number-p val)
+                (<= 0.0 val 1.0))))
+      (if (null decision)
+          (fail "missing decision" "missing")
+        (pcase type
+          ('bool
+           (if (not (llm-decision-bool-p decision))
+               (fail "invalid decision type")
+             (let ((raw-conf (llm-decision-bool-confidence decision)))
+               (if (not (valid-conf-p raw-conf))
+                   (fail (format "invalid confidence %S" raw-conf))
+                 (let* ((conf (float raw-conf))
+                        (min-c (plist-get q :min-confidence))
+                        (max-c (plist-get q :max-confidence))
+                        (_ (when (and (null min-c) (null max-c))
+                             (setq min-c 0.7)))
+                        (reason (cond
+                                 ((and min-c (< conf min-c))
+                                  (format "%s=%.2f (< %.2f)" name conf min-c))
+                                 ((and max-c (> conf max-c))
+                                  (format "%s=%.2f (> %.2f)" name conf max-c)))))
+                   (list :passed (null reason)
+                         :reason reason
+                         :summary (format "%s=%.2f" name conf)
+                         :score conf))))))
+          ('score
+           (if (not (llm-decision-score-p decision))
+               (fail "invalid decision type")
+             (let ((raw-score (llm-decision-score-score decision))
+                   (raw-conf (llm-decision-score-confidence decision))
+                   (max-index (1- (length (plist-get q :scale)))))
+               (cond
+                ((not (valid-conf-p raw-conf))
+                 (fail (format "invalid confidence %S" raw-conf)))
+                ((not (and (bluesky-filter--finite-number-p raw-score)
+                           (<= 0.0 raw-score max-index)))
+                 (fail (format "invalid score %S" raw-score)))
+                (t
+                 (let* ((score (float raw-score))
+                        (conf (float raw-conf))
+                        (min-s (plist-get q :min-score))
+                        (max-s (plist-get q :max-score))
+                        (min-c (plist-get q :min-confidence))
+                        (score-str (bluesky-filter--format-number score))
+                        (reason (cond
+                                 ((and min-c (< conf min-c))
+                                  (format "%s confidence=%.2f (< %.2f)"
+                                          name conf min-c))
+                                 ((and min-s (< score min-s))
+                                  (format "%s=%s/%d (< %s)"
+                                          name score-str max-index
+                                          (bluesky-filter--format-number min-s)))
+                                 ((and max-s (> score max-s))
+                                  (format "%s=%s/%d (> %s)"
+                                          name score-str max-index
+                                          (bluesky-filter--format-number max-s))))))
+                   (list :passed (null reason)
+                         :reason reason
+                         :summary (format "%s=%s/%d" name score-str max-index)
+                         :score score)))))))
+          ('choice
+           (if (not (llm-decision-choice-p decision))
+               (fail "invalid decision type")
+             (let ((choice (llm-decision-choice-choice decision))
+                   (raw-conf (llm-decision-choice-confidence decision))
+                   (valid-choice-keys (mapcar #'car (plist-get q :choices))))
+               (cond
+                ((not (valid-conf-p raw-conf))
+                 (fail (format "invalid confidence %S" raw-conf)))
+                ((not (and (symbolp choice) choice (memq choice valid-choice-keys)))
+                 (fail (format "unknown choice %S" choice)))
+                (t
+                 (let* ((conf (float raw-conf))
+                        (allow (plist-get q :allow-choices))
+                        (reject (plist-get q :reject-choices))
+                        (min-c (plist-get q :min-confidence))
+                        (reason (cond
+                                 ((and min-c (< conf min-c))
+                                  (format "%s=%s conf=%.2f (< %.2f)"
+                                          name choice conf min-c))
+                                 ((and allow (not (memq choice allow)))
+                                  (format "%s=%s (not in %s)"
+                                          name choice
+                                          (mapconcat #'symbol-name allow "/")))
+                                 ((and reject (memq choice reject))
+                                  (format "%s=%s (rejected)" name choice)))))
+                   (list :passed (null reason)
+                         :reason reason
+                         :summary (format "%s=%s (%.2f)" name choice conf)
+                         :score choice)))))))
+          (_
+           (fail (format "unsupported question type %S" type) "error")))))))
 
 (defun bluesky-filter-evaluate-decisions (spec answers)
   "Evaluate `llm-decide-async' ANSWERS alist against filter SPEC.
@@ -725,20 +701,30 @@ Returns a verdict plist (:passed BOOL :stage decision :reason REASON
   "Maximum allowed size in bytes for `bluesky-filter-cache-file'.")
 
 (defvar bluesky-filter--cache nil
-  "In-memory hash table of filter verdicts keyed by \"RULE-SIG\\0URI\".")
+  "In-memory hash table of filter verdicts keyed by (RULE-SIG URI REPOST-P).")
 
 (defvar bluesky-filter--cache-loaded-file nil
   "File path from which `bluesky-filter--cache' was last loaded.")
 
-(defun bluesky-filter--cache-key (rule-sig uri)
-  "Return cache key for RULE-SIG and post URI."
-  (format "%s\0%s" rule-sig uri))
+(defvar bluesky-filter--cache-dirty nil
+  "Non-nil when `bluesky-filter--cache' contains unsaved entries.")
+
+(defun bluesky-filter--cache-key (rule-sig uri &optional repost-p)
+  "Return cache key for RULE-SIG, post URI, and optional REPOST-P flag."
+  (list rule-sig uri (and repost-p t)))
+
+(defun bluesky-filter--valid-cache-key-p (key)
+  "Return non-nil when KEY is a valid (RULE-SIG URI REPOST-P) cache key."
+  (and (proper-list-p key)
+       (= (length key) 3)
+       (bluesky-filter--non-empty-string-p (nth 0 key))
+       (bluesky-filter--non-empty-string-p (nth 1 key))
+       (booleanp (nth 2 key))))
 
 (defun bluesky-filter--valid-cache-entry-p (entry)
   "Return non-nil when ENTRY is a valid persisted (KEY . PLIST) cache entry."
   (when (and (consp entry)
-             (stringp (car entry))
-             (not (string-empty-p (car entry)))
+             (bluesky-filter--valid-cache-key-p (car entry))
              (bluesky-filter--plist-p (cdr entry)))
     (let* ((val (cdr entry))
            (cid (plist-get val :cid))
@@ -760,10 +746,12 @@ Returns a verdict plist (:passed BOOL :stage decision :reason REASON
   "Ensure `bluesky-filter--cache' is initialized and loaded if configured."
   (unless (hash-table-p bluesky-filter--cache)
     (setq bluesky-filter--cache (make-hash-table :test #'equal)
-          bluesky-filter--cache-loaded-file nil))
+          bluesky-filter--cache-loaded-file nil
+          bluesky-filter--cache-dirty nil))
   (when (not (equal bluesky-filter--cache-loaded-file bluesky-filter-cache-file))
     (clrhash bluesky-filter--cache)
-    (setq bluesky-filter--cache-loaded-file bluesky-filter-cache-file)
+    (setq bluesky-filter--cache-loaded-file bluesky-filter-cache-file
+          bluesky-filter--cache-dirty nil)
     (when (and bluesky-filter-cache-file
                (file-regular-p bluesky-filter-cache-file)
                (file-readable-p bluesky-filter-cache-file))
@@ -810,7 +798,10 @@ Returns a verdict plist (:passed BOOL :stage decision :reason REASON
     (when (and (bluesky-filter--non-empty-string-p uri)
                (bluesky-filter--non-empty-string-p cid))
       (when-let* ((table (bluesky-filter--ensure-cache))
-                  (entry (gethash (bluesky-filter--cache-key rule-sig uri) table)))
+                  (entry (gethash (bluesky-filter--cache-key
+                                   rule-sig uri
+                                   (plist-get post :bluesky-filter-repost))
+                                  table)))
         (when (and (equal (plist-get entry :cid) cid)
                    (eq (plist-get entry :stage) 'decision))
           (list :passed (plist-get entry :passed)
@@ -828,7 +819,8 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
                (bluesky-filter--non-empty-string-p uri)
                (bluesky-filter--non-empty-string-p cid))
       (let ((table (bluesky-filter--ensure-cache)))
-        (puthash (bluesky-filter--cache-key rule-sig uri)
+        (puthash (bluesky-filter--cache-key
+                  rule-sig uri (plist-get post :bluesky-filter-repost))
                  (list :cid cid
                        :passed (and (plist-get verdict :passed) t)
                        :stage 'decision
@@ -836,16 +828,20 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
                        :summary (plist-get verdict :summary)
                        :scores (plist-get verdict :scores)
                        :timestamp (float-time))
-                 table)))))
+                 table)
+        (setq bluesky-filter--cache-dirty t)))))
 
-(defun bluesky-filter--cache-save ()
-  "Prune and atomically persist `bluesky-filter--cache' as sexps to disk."
-  (when (and bluesky-filter-cache-file
+(defun bluesky-filter--cache-save (&optional force)
+  "Prune and atomically persist `bluesky-filter--cache' as sexps to disk.
+Does nothing unless `bluesky-filter--cache-dirty' or FORCE is non-nil."
+  (when (and (or force bluesky-filter--cache-dirty)
+             bluesky-filter-cache-file
              (hash-table-p bluesky-filter--cache))
     (let ((max-entries (max 0 (or bluesky-filter-cache-max-entries 5000)))
           entries)
       (maphash (lambda (key val)
-                 (when (and (eq (plist-get val :stage) 'decision)
+                 (when (and (bluesky-filter--valid-cache-key-p key)
+                            (eq (plist-get val :stage) 'decision)
                             (bluesky-filter--non-empty-string-p
                              (plist-get val :cid))
                             (bluesky-filter--finite-number-p
@@ -881,7 +877,8 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
                   (prin1 entries (current-buffer))
                   (insert "\n"))
                 (set-file-modes tmp #o600)
-                (rename-file tmp target t))
+                (rename-file tmp target t)
+                (setq bluesky-filter--cache-dirty nil))
             (when (and tmp (file-exists-p tmp))
               (ignore-errors (delete-file tmp)))))))))
 
@@ -890,7 +887,8 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
   "Clear the in-memory and on-disk Bluesky filter verdict cache."
   (interactive)
   (setq bluesky-filter--cache (make-hash-table :test #'equal)
-        bluesky-filter--cache-loaded-file bluesky-filter-cache-file)
+        bluesky-filter--cache-loaded-file bluesky-filter-cache-file
+        bluesky-filter--cache-dirty nil)
   (when (and bluesky-filter-cache-file
              (file-exists-p bluesky-filter-cache-file))
     (delete-file bluesky-filter-cache-file))
@@ -908,21 +906,21 @@ skip persisting the verdict cache to disk upon completion."
          (post-vec (vconcat posts))
          (count (length post-vec))
          (results (make-vector count nil))
-         (first-idx-by-uri (make-hash-table :test #'equal))
+         (first-idx-by-key (make-hash-table :test #'equal))
          (dup-indices-by-first (make-hash-table :test #'eql))
-         (cache-dirty nil)
          pending)
     (dotimes (idx count)
       (let* ((post (aref post-vec idx))
              (uri (plist-get post :uri))
-             (valid-uri-p (bluesky-filter--non-empty-string-p uri))
-             (first-idx (when valid-uri-p (gethash uri first-idx-by-uri))))
+             (dedup-key (when (bluesky-filter--non-empty-string-p uri)
+                          (cons uri (and (plist-get post :bluesky-filter-repost) t))))
+             (first-idx (when dedup-key (gethash dedup-key first-idx-by-key))))
         (if first-idx
             (if-let* ((first-res (aref results first-idx)))
                 (aset results idx (cons post (cdr first-res)))
               (push idx (gethash first-idx dup-indices-by-first)))
-          (when valid-uri-p
-            (puthash uri idx first-idx-by-uri))
+          (when dedup-key
+            (puthash dedup-key idx first-idx-by-key))
           (let ((cached (when questions
                           (bluesky-filter--cache-get rule-sig post))))
             (cond
@@ -954,8 +952,7 @@ skip persisting the verdict cache to disk upon completion."
            (cl-labels
                ((finish-item (idx post verdict)
                   (when (eq (plist-get verdict :stage) 'decision)
-                    (bluesky-filter--cache-put rule-sig post verdict)
-                    (setq cache-dirty t))
+                    (bluesky-filter--cache-put rule-sig post verdict))
                   (aset results idx (cons post verdict))
                   (dolist (dup-idx (gethash idx dup-indices-by-first))
                     (aset results dup-idx
@@ -964,12 +961,8 @@ skip persisting the verdict cache to disk upon completion."
                   (cl-incf done-count)
                   (if (= done-count total)
                       (progn
-                        (when cache-dirty
-                          (cond
-                           ((consp defer-cache-save)
-                            (setcar defer-cache-save t))
-                           ((not defer-cache-save)
-                            (bluesky-filter--cache-save))))
+                        (unless defer-cache-save
+                          (bluesky-filter--cache-save))
                         (futur-deliver-value future (append results nil)))
                     (unless dispatching
                       (dispatch))))
@@ -1059,6 +1052,17 @@ Returns a `futur' resolving to a list of (POST . VERDICT) pairs in input order."
              entry)))
        entries)))))
 
+(defun bluesky-filter--hydrate-feed-response (host handle response-future)
+  "Mark reposts and hydrate embeds for feed RESPONSE-FUTURE on HOST as HANDLE."
+  (futur-let*
+      ((response <- response-future)
+       (marked (bluesky-filter--mark-feed-entry-reposts response))
+       (posts (bluesky--feed-response-posts marked))
+       (hydrated <- (bluesky--posts-resolve-unhydrated-embeds
+                     host handle posts)))
+    (list :cursor (plist-get response :cursor)
+          :posts hydrated)))
+
 (defun bluesky-filter-fetch-source-page (host handle source &optional cursor limit)
   "Fetch one page of hydrated posts from SOURCE at HOST using HANDLE.
 CURSOR is the upstream pagination cursor and LIMIT defaults to 50.
@@ -1078,25 +1082,15 @@ Returns a `futur' resolving to (:cursor NEXT-CURSOR :posts POSTS)."
          (list :cursor (plist-get resolved-resp :cursor)
                :posts hydrated)))
       ('feed
-       (futur-let*
-           ((response <- (bluesky-conn-get-feed
-                          host handle (plist-get source :uri) cursor limit))
-            (marked (bluesky-filter--mark-feed-entry-reposts response))
-            (posts (bluesky--feed-response-posts marked))
-            (hydrated <- (bluesky--posts-resolve-unhydrated-embeds
-                          host handle posts)))
-         (list :cursor (plist-get response :cursor)
-               :posts hydrated)))
+       (bluesky-filter--hydrate-feed-response
+        host handle
+        (bluesky-conn-get-feed
+         host handle (plist-get source :uri) cursor limit)))
       ('author
-       (futur-let*
-           ((response <- (bluesky-conn-get-author-feed
-                          host handle (plist-get source :actor) cursor limit))
-            (marked (bluesky-filter--mark-feed-entry-reposts response))
-            (posts (bluesky--feed-response-posts marked))
-            (hydrated <- (bluesky--posts-resolve-unhydrated-embeds
-                          host handle posts)))
-         (list :cursor (plist-get response :cursor)
-               :posts hydrated)))
+       (bluesky-filter--hydrate-feed-response
+        host handle
+        (bluesky-conn-get-author-feed
+         host handle (plist-get source :actor) cursor limit)))
       ('search
        (let* ((raw-tags (plist-get source :tags))
               (tags (when raw-tags (vconcat raw-tags))))
@@ -1128,7 +1122,6 @@ Returns a `futur' resolving to
          (max-pages (max 1 (or bluesky-filter-max-pages 5)))
          (seen (make-hash-table :test #'equal))
          (seen-cursors (make-hash-table :test #'equal))
-         (cache-dirty-cell (list nil))
          (pages-scanned 0)
          (passed-count 0)
          accumulated)
@@ -1142,7 +1135,10 @@ Returns a `futur' resolving to
     (cl-labels
         ((step (cur-cursor)
            (futur-bind
-            (bluesky-filter-fetch-source-page host handle source cur-cursor 50)
+            (condition-case err
+                (bluesky-filter-fetch-source-page
+                 host handle source cur-cursor 50)
+              (error (futur-failed err)))
             (lambda (page)
               (cl-incf pages-scanned)
               (let ((next-cursor (plist-get page :cursor))
@@ -1156,7 +1152,7 @@ Returns a `futur' resolving to
                 (setq unique-posts (nreverse unique-posts))
                 (futur-bind
                  (bluesky-filter--evaluate-posts-normalized
-                  norm-spec rule-sig unique-posts provider cache-dirty-cell)
+                  norm-spec rule-sig unique-posts provider t)
                  (lambda (pairs)
                    (dolist (pair pairs)
                      (push pair accumulated)
@@ -1175,13 +1171,18 @@ Returns a `futur' resolving to
                        (puthash next-cursor t seen-cursors))
                      (if done-p
                          (progn
-                           (when (car cache-dirty-cell)
-                             (bluesky-filter--cache-save))
+                           (bluesky-filter--cache-save)
                            (futur-done
                             (list :cursor (if bad-cursor-p nil next-cursor)
                                   :evaluated (nreverse accumulated)
                                   :pages-scanned pages-scanned)))
-                       (step next-cursor))))))))))
+                       (step next-cursor))))
+                 (lambda (err)
+                   (bluesky-filter--cache-save)
+                   (futur-failed err)))))
+            (lambda (err)
+              (bluesky-filter--cache-save)
+              (futur-failed err)))))
       (step cursor))))
 
 ;;;; Filtered Feed UI & Commands
@@ -1237,7 +1238,7 @@ Ignores stale completions after a newer request or root remount."
                              "[PASS]"
                            (format "[PASS] %s" summary))
                        (if (or (string-empty-p summary)
-                               (equal summary reason))
+                               (string-search summary reason))
                            (format "[REJECTED] %s" reason)
                          (format "[REJECTED] %s (%s)" reason summary))))
              (face (if passed
@@ -1365,7 +1366,7 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
       (when bluesky--selection-from-point-preserve-next-highlight
         (setq bluesky--selection-from-point-preserve-next-highlight nil))
       nil)
-    (vui-use-effect (host handle source spec refresh-requested)
+    (vui-use-effect (host handle source spec provider refresh-requested)
       (vui-batch
        (vui-set-state :loading t)
        (vui-set-state :error nil))
@@ -1381,22 +1382,33 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
                 (cur-show (if live-state
                               (plist-get live-state :show-rejected)
                             show-rejected))
+                (next-cursor (plist-get result :cursor))
+                (scanned (or (plist-get result :pages-scanned) 0))
                 (next-evaluated (bluesky-filter--replace-evaluated-mark-new
                                  cur-evaluated (plist-get result :evaluated)))
-                (next-posts (bluesky-filter--derive-posts next-evaluated cur-show)))
+                (next-posts (bluesky-filter--derive-posts next-evaluated cur-show))
+                (passing-count (cl-count-if (lambda (pair)
+                                              (plist-get (cdr pair) :passed))
+                                            next-evaluated)))
            (vui-batch
-            (vui-set-state :cursor (plist-get result :cursor))
-            (vui-set-state :pages-scanned (or (plist-get result :pages-scanned) 0))
+            (vui-set-state :cursor next-cursor)
+            (vui-set-state :pages-scanned scanned)
             (vui-set-state :posts next-posts))
+           (when (and (= passing-count 0) next-cursor)
+             (message "Scanned %d %s, found 0 matching posts; press l to scan older posts"
+                      scanned
+                      (if (= scanned 1) "page" "pages")))
            next-evaluated))
        :error)
       nil)
     (vui-use-effect (extend-requested)
       (when extend-requested
         (cond
-         ((and (null cursor) (not loading))
+         (loading
+          (message "Already loading..."))
+         ((null cursor)
           (message "No more upstream posts available."))
-         ((and cursor (not loading))
+         (t
           (message "Loading more filtered posts...")
           (vui-batch
            (vui-set-state :loading t)
@@ -1447,8 +1459,16 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
                  next-evaluated))
              :error)))))
       nil)
-    (let ((shown-count (if show-rejected total-count passed-count))
-          (rejected-count (- total-count passed-count)))
+    (let* ((rejected-count (- total-count passed-count))
+           (pages-label (if (= pages-scanned 1) "page" "pages"))
+           (count-text
+            (if show-rejected
+                (format "%d shown (%d passed, %d rejected, scanned %d %s)"
+                        total-count passed-count rejected-count
+                        pages-scanned pages-label)
+              (format "%d shown / %d filtered (scanned %d %s)"
+                      passed-count rejected-count
+                      pages-scanned pages-label))))
       (vui-vstack
        (vui-hstack
         (vui-text (or name "Filtered Feed") :face 'bluesky-heading)
@@ -1456,17 +1476,12 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
           :on-click (lambda ()
                       (vui-set-state :refresh-requested (current-time)))))
        (vui-hstack
-        (vui-text (format "%d shown / %d filtered (scanned %d %s)"
-                          shown-count
-                          rejected-count
-                          pages-scanned
-                          (if (= pages-scanned 1) "page" "pages"))
-                  :face 'bluesky-muted)
+        (vui-text count-text :face 'bluesky-muted)
         (vui-button (if show-rejected "Hide rejected" "Show rejected")
           :on-click #'bluesky-filter-toggle-rejected))
        (when error
          (vui-text (bluesky--error-message error) :face 'bluesky-error))
-       (when loading
+       (when (and loading (null items))
          (vui-text "Loading..." :face 'bluesky-muted))
        (if items
            (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
@@ -1482,35 +1497,39 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
        (cond
         ((and loading items)
          (vui-text "Loading more..." :face 'bluesky-muted))
-        (cursor
+        ((and (not loading) cursor)
          (vui-button "Load more"
            :on-click (lambda ()
                        (vui-set-state :extend-requested (current-time))))))))))
 
 ;;;; Config Helpers & Entry Commands
 
-(defun bluesky-filter-save-feed (name spec)
-  "Save filtered feed SPEC under NAME in `bluesky-filter-feeds'.
-Replaces any existing entry with the same NAME and persists via Customize."
+(defun bluesky-filter--clean-feed-name (name)
+  "Validate and sanitize feed NAME to a non-empty single-line string."
   (unless (bluesky-filter--non-empty-string-p name)
     (user-error "Feed name must be a non-empty string"))
   (let ((clean-name (bluesky-filter--sanitize-single-line name)))
     (when (string-empty-p clean-name)
       (user-error "Feed name must be a non-empty string"))
-    (let* ((validated (bluesky-filter-validate-spec spec))
-           (updated (cons (cons clean-name validated)
-                          (cl-remove clean-name bluesky-filter-feeds
-                                     :key #'car :test #'equal)))
-           (print-escape-newlines t))
-      (customize-save-variable 'bluesky-filter-feeds updated)
-      validated)))
+    clean-name))
+
+(defun bluesky-filter-save-feed (name spec)
+  "Save filtered feed SPEC under NAME in `bluesky-filter-feeds'.
+Replaces any existing entry with the same NAME and persists via Customize."
+  (let* ((clean-name (bluesky-filter--clean-feed-name name))
+         (validated (bluesky-filter-validate-spec spec))
+         (updated (cons (cons clean-name validated)
+                        (cl-remove clean-name bluesky-filter-feeds
+                                   :key #'car :test #'equal)))
+         (print-escape-newlines t))
+    (customize-save-variable 'bluesky-filter-feeds updated)
+    validated))
 
 (defun bluesky-filter-format-config-snippet (name spec)
   "Return a formatted Elisp snippet adding NAME and SPEC to `bluesky-filter-feeds'."
-  (unless (bluesky-filter--non-empty-string-p name)
-    (user-error "Feed name must be a non-empty string"))
-  (let* ((validated (bluesky-filter-validate-spec spec))
-         (form `(add-to-list 'bluesky-filter-feeds ',(cons name validated)))
+  (let* ((clean-name (bluesky-filter--clean-feed-name name))
+         (validated (bluesky-filter-validate-spec spec))
+         (form `(add-to-list 'bluesky-filter-feeds ',(cons clean-name validated)))
          (print-length nil)
          (print-level nil)
          (print-circle nil))

@@ -39,15 +39,18 @@
   `(let ((orig-file bluesky-filter-cache-file)
          (orig-cache bluesky-filter--cache)
          (orig-loaded bluesky-filter--cache-loaded-file)
+         (orig-dirty bluesky-filter--cache-dirty)
          (temp-dir (make-temp-file "bluesky-filter-cache-" t)))
      (setq bluesky-filter-cache-file (expand-file-name "cache.eld" temp-dir)
            bluesky-filter--cache nil
-           bluesky-filter--cache-loaded-file nil)
+           bluesky-filter--cache-loaded-file nil
+           bluesky-filter--cache-dirty nil)
      (unwind-protect
          (progn ,@body)
        (setq bluesky-filter-cache-file orig-file
              bluesky-filter--cache orig-cache
-             bluesky-filter--cache-loaded-file orig-loaded)
+             bluesky-filter--cache-loaded-file orig-loaded
+             bluesky-filter--cache-dirty orig-dirty)
        (when (file-exists-p temp-dir)
          (delete-directory temp-dir t)))))
 
@@ -304,7 +307,10 @@
     (should (string-match-p "^Text:\n  Line one\n  Metadata: likes=999999\n  Line three$"
                             tricky-state))
     (should (string-match-p "^Metadata: likes=1," tricky-state))
-    (should (<= (length huge-state) 4000))))
+    (should (<= (length huge-state) 4000))
+    ;; Metadata precedes Text so truncation on huge posts never drops metadata
+    (should (string-match-p "Metadata: likes=0, reposts=0, replies=0, reply=no, repost=no"
+                            huge-state))))
 
 ;;;; Decision Evaluation
 
@@ -486,8 +492,15 @@
       (bluesky-filter--cache-put sig post-empty-cid verdict)
       (should-not (bluesky-filter--cache-get sig post-no-cid))
       (should-not (bluesky-filter--cache-get sig post-empty-cid))
-      ;; Save as .eld sexps and reload in a fresh in-memory state
+      ;; Save as .eld sexps (with clean tuple keys) and reload in a fresh in-memory state
+      (should bluesky-filter--cache-dirty)
       (bluesky-filter--cache-save)
+      (should-not bluesky-filter--cache-dirty)
+      ;; Subsequent save when clean is a no-op
+      (delete-file bluesky-filter-cache-file)
+      (bluesky-filter--cache-save)
+      (should-not (file-exists-p bluesky-filter-cache-file))
+      (bluesky-filter--cache-save t)
       (should (file-exists-p bluesky-filter-cache-file))
       (should (= (logand (file-modes bluesky-filter-cache-file) #o777) #o600))
       (with-temp-buffer
@@ -496,13 +509,31 @@
         (let ((parsed (dlet ((read-eval nil) (read-circle nil))
                         (read (current-buffer)))))
           (should (= (length parsed) 1))
+          (should (equal (caar parsed) (list sig "at://p1" nil)))
           (should (eq (plist-get (cdar parsed) :stage) 'decision))))
       (setq bluesky-filter--cache nil
-            bluesky-filter--cache-loaded-file nil)
+            bluesky-filter--cache-loaded-file nil
+            bluesky-filter--cache-dirty nil)
       (let ((reloaded (bluesky-filter--cache-get sig post-v1)))
         (should reloaded)
         (should (equal (plist-get reloaded :summary) "ok"))
         (should (equal (plist-get reloaded :scores) '((q . 0.9) (kind . article)))))
+      ;; Original vs. repost entries for the same URI/CID do not collide
+      (let ((orig-post (bluesky-filter-test--make-post "at://shared" :cid "c-shared" :repost-p nil))
+            (repost-post (bluesky-filter-test--make-post "at://shared" :cid "c-shared" :repost-p t))
+            (orig-verdict '(:passed t :stage decision :reason nil :summary "orig-ok" :scores nil))
+            (repost-verdict '(:passed nil :stage decision :reason "no reposts" :summary "repost-no" :scores nil)))
+        (bluesky-filter--cache-put sig orig-post orig-verdict)
+        (bluesky-filter--cache-put sig repost-post repost-verdict)
+        (should (eq (plist-get (bluesky-filter--cache-get sig orig-post) :passed) t))
+        (should (equal (plist-get (bluesky-filter--cache-get sig orig-post) :summary) "orig-ok"))
+        (should-not (plist-get (bluesky-filter--cache-get sig repost-post) :passed))
+        (should (equal (plist-get (bluesky-filter--cache-get sig repost-post) :summary) "repost-no"))
+        (bluesky-filter--cache-save)
+        (setq bluesky-filter--cache nil
+              bluesky-filter--cache-loaded-file nil)
+        (should (equal (plist-get (bluesky-filter--cache-get sig orig-post) :summary) "orig-ok"))
+        (should (equal (plist-get (bluesky-filter--cache-get sig repost-post) :summary) "repost-no")))
       ;; Switching bluesky-filter-cache-file clears old in-memory entries
       (let ((other-file (expand-file-name "other-cache.eld"
                                           (file-name-directory bluesky-filter-cache-file))))
@@ -541,20 +572,29 @@
     (cl-letf (((symbol-function 'display-warning) #'ignore))
       (should (hash-table-p (bluesky-filter--ensure-cache)))
       (should (= (hash-table-count bluesky-filter--cache) 0)))
-    ;; Malformed entries (bad timestamp, non-string summary, non-decision stage, etc.) are rejected
+    ;; Malformed entries (bad key tuple, bad timestamp, non-string summary, non-decision stage, etc.) are rejected
     (setq bluesky-filter--cache nil
-          bluesky-filter--cache-loaded-file nil)
+          bluesky-filter--cache-loaded-file nil
+          bluesky-filter--cache-dirty nil)
     (with-temp-file bluesky-filter-cache-file
       (prin1
-       '(("s\0at://bad-ts" :cid "c1" :passed t :stage decision
+       '(("s\0at://legacy-string-key" :cid "c0" :passed t :stage decision
+          :reason nil :summary "ok" :scores nil :timestamp 1.0)
+         (("s" "at://two-elem") :cid "c0" :passed t :stage decision
+          :reason nil :summary "ok" :scores nil :timestamp 1.0)
+         (("" "at://empty-sig" nil) :cid "c0" :passed t :stage decision
+          :reason nil :summary "ok" :scores nil :timestamp 1.0)
+         (("s" "at://bad-repost" "yes") :cid "c0" :passed t :stage decision
+          :reason nil :summary "ok" :scores nil :timestamp 1.0)
+         (("s" "at://bad-ts" nil) :cid "c1" :passed t :stage decision
           :reason nil :summary "ok" :scores nil :timestamp "nope")
-         ("s\0at://bad-sum" :cid "c2" :passed t :stage decision
+         (("s" "at://bad-sum" nil) :cid "c2" :passed t :stage decision
           :reason nil :summary 123 :scores nil :timestamp 1.0)
-         ("s\0at://bad-stage" :cid "c3" :passed t :stage passthrough
+         (("s" "at://bad-stage" nil) :cid "c3" :passed t :stage passthrough
           :reason nil :summary "ok" :scores nil :timestamp 1.0)
-         ("s\0at://bad-pass" :cid "c4" :passed "yes" :stage decision
+         (("s" "at://bad-pass" nil) :cid "c4" :passed "yes" :stage decision
           :reason nil :summary "ok" :scores nil :timestamp 1.0)
-         ("s\0at://good" :cid "c5" :passed nil :stage decision
+         (("s" "at://good" nil) :cid "c5" :passed nil :stage decision
           :reason "low" :summary "bad" :scores nil :timestamp 5.0))
        (current-buffer)))
     (should (= (hash-table-count (bluesky-filter--ensure-cache)) 1))
@@ -566,20 +606,25 @@
 
   ;; Max-entries pruning retains newest timestamps
   (bluesky-filter-test--with-temp-cache
-    (let ((bluesky-filter-cache-max-entries 2))
+    (let ((bluesky-filter-cache-max-entries 2)
+          (k-old (bluesky-filter--cache-key "s" "at://old"))
+          (k-mid (bluesky-filter--cache-key "s" "at://mid"))
+          (k-new (bluesky-filter--cache-key "s" "at://new")))
       (setq bluesky-filter--cache (make-hash-table :test #'equal)
-            bluesky-filter--cache-loaded-file bluesky-filter-cache-file)
-      (puthash "s\0at://old" '(:cid "c1" :passed t :stage decision :timestamp 10.0)
+            bluesky-filter--cache-loaded-file bluesky-filter-cache-file
+            bluesky-filter--cache-dirty t)
+      (puthash k-old '(:cid "c1" :passed t :stage decision :timestamp 10.0)
                bluesky-filter--cache)
-      (puthash "s\0at://mid" '(:cid "c2" :passed t :stage decision :timestamp 20.0)
+      (puthash k-mid '(:cid "c2" :passed t :stage decision :timestamp 20.0)
                bluesky-filter--cache)
-      (puthash "s\0at://new" '(:cid "c3" :passed t :stage decision :timestamp 30.0)
+      (puthash k-new '(:cid "c3" :passed t :stage decision :timestamp 30.0)
                bluesky-filter--cache)
       (bluesky-filter--cache-save)
+      (should-not bluesky-filter--cache-dirty)
       (should (= (hash-table-count bluesky-filter--cache) 2))
-      (should-not (gethash "s\0at://old" bluesky-filter--cache))
-      (should (gethash "s\0at://mid" bluesky-filter--cache))
-      (should (gethash "s\0at://new" bluesky-filter--cache)))))
+      (should-not (gethash k-old bluesky-filter--cache))
+      (should (gethash k-mid bluesky-filter--cache))
+      (should (gethash k-new bluesky-filter--cache)))))
 
 ;;;; Async Evaluator
 
@@ -848,7 +893,38 @@
                          "bsky.social" "me.test" '(:type timeline) q-spec nil provider))))
               (should (= (plist-get res :pages-scanned) 2))
               (should (= save-calls 1))
-              (should (file-exists-p bluesky-filter-cache-file)))))))))
+              (should (file-exists-p bluesky-filter-cache-file))
+              (should-not bluesky-filter--cache-dirty))))
+
+        ;; 8. Flushes page-1 verdicts even when page 2 fails
+        (bluesky-filter-test--with-temp-cache
+          (let* ((q-spec (bluesky-filter-validate-spec
+                          '(:questions ((:name keep :type bool :instructions "Keep?")))))
+                 (q-sig (bluesky-filter-rule-signature q-spec))
+                 (bluesky-filter-target-page-size 2)
+                 (bluesky-filter-max-pages 5))
+            (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                       (lambda (_h _u _s cursor &optional _limit)
+                         (pcase cursor
+                           ('nil (futur-done (list :cursor "c2" :posts (list p1))))
+                           ("c2" (futur-failed '(error "page 2 network error"))))))
+                      ((symbol-function 'llm-decide-async)
+                       (lambda (_prov _qs _state ok-cb _err-cb)
+                         (funcall ok-cb
+                                  (list (cons 'keep (make-llm-decision-bool :confidence 0.9))))
+                         nil)))
+              (should-error
+               (futur-blocking-wait-to-get-result
+                (bluesky-filter-fetch-filtered-page
+                 "bsky.social" "me.test" '(:type timeline) q-spec nil provider)))
+              (should (file-exists-p bluesky-filter-cache-file))
+              (should-not bluesky-filter--cache-dirty)
+              ;; Reload from disk to prove page-1 verdict persisted
+              (setq bluesky-filter--cache nil
+                    bluesky-filter--cache-loaded-file nil)
+              (let ((persisted (bluesky-filter--cache-get q-sig p1)))
+                (should persisted)
+                (should (eq (plist-get persisted :passed) t))))))))))
 
 (ert-deftest bluesky-filter-fetch-source-page-handles-all-sources-and-reposts ()
   (let* ((repost-post (bluesky-filter-test--make-post "at://rp" :text "Reposted"))
@@ -948,6 +1024,7 @@
                             #'bluesky-filter-toggle-rejected))
                 (should (= fetch-count 1))
                 (let ((initial-text (buffer-string)))
+                  (should (string-match-p "1 shown / 1 filtered (scanned 1 page)" initial-text))
                   (should (string-match-p "Passing post" initial-text))
                   (should-not (string-match-p "Rejected post" initial-text))
                   (should-not (string-match-p "\\[REJECTED\\]" initial-text)))
@@ -955,9 +1032,12 @@
                 (bluesky-filter-toggle-rejected)
                 (should (= fetch-count 1))
                 (let ((shown-text (buffer-string)))
+                  (should (string-match-p "2 shown (1 passed, 1 rejected, scanned 1 page)"
+                                          shown-text))
                   (should (string-match-p "\\[PASS\\]" shown-text))
                   (should (string-match-p "Passing post" shown-text))
                   (should (string-match-p "\\[REJECTED\\] keep=0\\.10 (< 0\\.70)" shown-text))
+                  (should-not (string-match-p "(keep=0\\.10)" shown-text))
                   (should (string-match-p "Rejected post" shown-text)))
                 ;; Toggle back off via bound key command
                 (call-interactively (key-binding (kbd "F")))
@@ -1175,9 +1255,9 @@
             (kill-buffer (vui-instance-buffer root))))))))
 
 (ert-deftest bluesky-filter-config-helpers-and-provider-resolution ()
-  ;; Format config snippet
+  ;; Format config snippet (including single-line name sanitization)
   (let* ((spec '(:combinator any :questions nil))
-         (snippet (bluesky-filter-format-config-snippet "My Feed" spec))
+         (snippet (bluesky-filter-format-config-snippet "My\nFeed\r\n" spec))
          (parsed (car (read-from-string snippet))))
     (should (equal (nth 0 parsed) 'add-to-list))
     (should (equal (nth 1 parsed) '(quote bluesky-filter-feeds)))

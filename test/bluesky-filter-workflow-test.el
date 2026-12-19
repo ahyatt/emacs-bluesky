@@ -127,7 +127,7 @@
                                  :fallback_search_query "emacs lisp"
                                  :rationale "Look for Emacs feeds."))
                             (json-encode
-                             '(:selected_uris ["at://feed/empty" "at://feed/good"]
+                             '(:selected_uris ["at://feed/empty" "at://feed/empty" "at://feed/good"]
                                :use_fallback_search :json-false
                                :rationale "Best matching feeds."))))
                  nil))
@@ -635,6 +635,77 @@
         (when-let* ((buf (get-buffer bluesky-filter-review-buffer-name)))
           (kill-buffer buf))))))
 
+(ert-deftest bluesky-filter-workflow-superseded-run-create-short-circuits ()
+  (let* ((provider (make-bluesky-filter-workflow-test-provider
+                    :caps '(generation json-response decision)))
+         (bluesky-filter-chat-provider provider)
+         (bluesky-filter-decision-provider provider)
+         (bluesky-filter-cache-file nil)
+         (bluesky-filter--cache nil)
+         (sample (bluesky-filter-workflow-test--make-post "at://s1" "Sample"))
+         (discover-calls 0)
+         (compile-calls 0)
+         (eval-calls 0)
+         run1-discover-fut
+         run1-compile-fut
+         run2-discover-fut)
+    (cl-letf (((symbol-function 'bluesky-filter-workflow-discover-source)
+               (lambda (_host _handle desc &optional _prov)
+                 (cl-incf discover-calls)
+                 (let ((fut (futur-new (lambda (_f) nil))))
+                   (if (equal desc "first")
+                       (setq run1-discover-fut fut)
+                     (setq run2-discover-fut fut))
+                   fut)))
+              ((symbol-function 'bluesky-filter-workflow--compile-rules-from-samples)
+               (lambda (_source _desc _posts _prov)
+                 (cl-incf compile-calls)
+                 (setq run1-compile-fut (futur-new (lambda (_f) nil)))
+                 run1-compile-fut))
+              ((symbol-function 'bluesky-filter-evaluate-posts)
+               (lambda (_spec _posts &optional _prov _defer)
+                 (cl-incf eval-calls)
+                 (futur-done nil)))
+              ((symbol-function 'pop-to-buffer)
+               (lambda (buf &rest _) (set-buffer buf))))
+      (unwind-protect
+          (progn
+            ;; Case 1: superseded during step 1 -> step 2 never called for run 1
+            (let ((f1 (bluesky-filter-workflow--run-create
+                       "first" "bsky.social" '(:handle "me.test") provider provider))
+                  (_f2 (bluesky-filter-workflow--run-create
+                        "second" "bsky.social" '(:handle "me.test") provider provider)))
+              (should (= discover-calls 2))
+              (futur-deliver-value
+               run1-discover-fut
+               (list :source '(:type timeline)
+                     :rationale "Timeline."
+                     :sample-posts (list sample)))
+              (futur-blocking-wait-to-get-result f1)
+              (should (= compile-calls 0))
+              (should (= eval-calls 0))
+              ;; Case 2: run 2 reaches step 2, then run 3 supersedes it before step 3
+              (futur-deliver-value
+               run2-discover-fut
+               (list :source '(:type timeline)
+                     :rationale "Timeline."
+                     :sample-posts (list sample)))
+              (let ((deadline (+ (float-time) 2.0)))
+                (while (and (< (float-time) deadline) (= compile-calls 0))
+                  (accept-process-output nil 0.01)))
+              (should (= compile-calls 1))
+              (bluesky-filter-workflow--run-create
+               "third" "bsky.social" '(:handle "me.test") provider provider)
+              (futur-deliver-value
+               run1-compile-fut
+               (list :name "Second"
+                     :rationale "Rules."
+                     :spec '(:questions nil :combinator all)))
+              (accept-process-output nil 0.02)
+              (should (= eval-calls 0))))
+        (when-let* ((buf (get-buffer bluesky-filter-review-buffer-name)))
+          (kill-buffer buf))))))
+
 (ert-deftest bluesky-filter-review-ready-state-and-overwrite-prompt ()
   (with-temp-buffer
     (bluesky-filter-review-mode)
@@ -646,22 +717,45 @@
                                 :min-confidence 0.7))
                    :combinator all))
            (bluesky-filter-feeds (list (cons "Existing Filter" spec)))
+           (rej-post (bluesky-filter-workflow-test--make-post "at://r1" "Rejected text"))
            save-calls
            prompted)
-      ;; Non-nil :status refuses s/c/o
+      ;; Non-nil :status hides Save/Copy/Open buttons and refuses s/c/o
       (setq bluesky-filter-review--state
             (list :name "Existing Filter"
+                  :description "Test"
                   :spec spec
                   :source '(:type timeline)
                   :host "bsky.social"
                   :session '(:handle "me.test")
                   :status "Evaluating 5 sample posts..."))
+      (bluesky-filter-review--render (current-buffer) bluesky-filter-review--state)
+      (let ((busy-text (buffer-string)))
+        (should-not (string-match-p "\\[Save (s)\\]" busy-text))
+        (should-not (string-match-p "\\[Copy snippet (c)\\]" busy-text))
+        (should-not (string-match-p "\\[Open feed (o)\\]" busy-text))
+        (should (string-match-p "\\[Revise prompt & retry (r)\\]" busy-text))
+        (should (string-match-p "\\[Quit (q)\\]" busy-text)))
       (should-error (bluesky-filter-review-save) :type 'user-error)
       (should-error (bluesky-filter-review-copy-snippet) :type 'user-error)
       (should-error (bluesky-filter-review-open-feed) :type 'user-error)
-      ;; Clear :status -> overwrite prompt declines
+      ;; Clear :status -> buttons appear, non-duplicated reject reason, overwrite prompt declines
       (setq bluesky-filter-review--state
-            (plist-put bluesky-filter-review--state :status nil))
+            (plist-put
+             (plist-put bluesky-filter-review--state :status nil)
+             :evaluated
+             (list (cons rej-post
+                         '(:passed nil :stage decision
+                           :reason "q1=0.10 (< 0.70)"
+                           :summary "q1=0.10"
+                           :scores ((q1 . 0.10)))))))
+      (bluesky-filter-review--render (current-buffer) bluesky-filter-review--state)
+      (let ((ready-text (buffer-string)))
+        (should (string-match-p "\\[Save (s)\\]" ready-text))
+        (should (string-match-p "\\[Copy snippet (c)\\]" ready-text))
+        (should (string-match-p "\\[Open feed (o)\\]" ready-text))
+        (should (string-match-p "Reason: q1=0\\.10 (< 0\\.70)" ready-text))
+        (should-not (string-match-p "(q1=0\\.10)" ready-text)))
       (cl-letf (((symbol-function 'yes-or-no-p)
                  (lambda (prompt)
                    (setq prompted prompt)
