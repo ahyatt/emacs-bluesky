@@ -23,10 +23,10 @@
 
 ;;; Commentary:
 ;; `bluesky-filter' adds declarative, LLM-driven feed filtering for
-;; `bluesky'.  Filter specs combine fast deterministic pre-filters with
-;; typed LLM decision questions (`bool', `score', and `choice') evaluated
-;; via `llm-decide-async', persistent verdict caching, upstream page
-;; backfilling, and a filtered timeline buffer integrated with `bluesky-mode'.
+;; `bluesky'.  Filter specs use typed LLM decision questions (`bool',
+;; `score', and `choice') evaluated via `llm-decide-async', persistent
+;; verdict caching, upstream page backfilling, and a filtered timeline
+;; buffer integrated with `bluesky-mode'.
 
 ;;; Code:
 
@@ -158,121 +158,6 @@ Signals a `user-error' with configuration instructions otherwise."
            (and (not (isnan value))
                 (< -1.0e+INF value 1.0e+INF)))))
 
-(defconst bluesky-filter--max-regex-length 256
-  "Maximum permitted length for user-supplied pre-filter regexps.")
-
-(defun bluesky-filter--regex-unsafe-p (regexp)
-  "Return a reason string if REGEXP contains backreferences or nested quantifiers."
-  (let ((len (length regexp))
-        (i 0)
-        (in-char-class nil)
-        (char-class-start nil)
-        (group-stack nil)
-        (prev-quant nil)
-        (reason nil))
-    (while (and (< i len) (not reason))
-      (let ((ch (aref regexp i)))
-        (cond
-         (in-char-class
-          (cond
-           ((and (eq ch ?\])
-                 (> i char-class-start))
-            (setq in-char-class nil
-                  char-class-start nil
-                  prev-quant nil))
-           ((and (eq ch ?^)
-                 (= i char-class-start))
-            (setq char-class-start (1+ i))))
-          (setq i (1+ i)))
-         ((eq ch ?\\)
-          (if (>= (1+ i) len)
-              (setq i (1+ i))
-            (let ((next (aref regexp (1+ i))))
-              (cond
-               ((<= ?1 next ?9)
-                (setq reason "backreferences are not allowed"))
-               ((eq next ?\()
-                (let ((non-capturing (and (< (+ i 3) len)
-                                          (eq (aref regexp (+ i 2)) ??)
-                                          (eq (aref regexp (+ i 3)) ?:))))
-                  (push nil group-stack)
-                  (setq prev-quant nil
-                        i (+ i (if non-capturing 4 2)))))
-               ((eq next ?\))
-                (let ((had-quant (pop group-stack)))
-                  (setq i (+ i 2))
-                  (when (and had-quant (< i len)
-                             (or (memq (aref regexp i) '(?* ?+))
-                                 (and (< (1+ i) len)
-                                      (eq (aref regexp i) ?\\)
-                                      (eq (aref regexp (1+ i)) ?\{))))
-                    (setq reason "nested quantifiers inside repeated group are not allowed"))
-                  (when (and had-quant group-stack)
-                    (setcar group-stack t))
-                  (setq prev-quant nil)))
-               ((eq next ?\{)
-                (if prev-quant
-                    (setq reason "stacked quantifiers are not allowed")
-                  (let ((close (string-match "\\\\}" regexp (+ i 2))))
-                    (when group-stack
-                      (setcar group-stack t))
-                    (setq prev-quant 'single
-                          i (if close (+ close 2) (+ i 2))))))
-               (t
-                (setq prev-quant nil
-                      i (+ i 2)))))))
-         ((eq ch ?\[)
-          (setq in-char-class t
-                char-class-start (1+ i)
-                prev-quant nil
-                i (1+ i)))
-         ((memq ch '(?* ?+))
-          (if prev-quant
-              (setq reason "stacked quantifiers are not allowed")
-            (when group-stack
-              (setcar group-stack t))
-            (setq prev-quant 'single
-                  i (1+ i))))
-         ((eq ch ??)
-          (cond
-           ((eq prev-quant 'single)
-            (setq prev-quant 'lazy
-                  i (1+ i)))
-           ((eq prev-quant 'lazy)
-            (setq reason "stacked quantifiers are not allowed"))
-           (t
-            (when group-stack
-              (setcar group-stack t))
-            (setq prev-quant 'single
-                  i (1+ i)))))
-         (t
-          (setq prev-quant nil
-                i (1+ i))))))
-    reason))
-
-(defun bluesky-filter--validate-regex (key value)
-  "Validate that VALUE is a non-empty safe Emacs regexp for KEY."
-  (unless (bluesky-filter--non-empty-string-p value)
-    (user-error "Pre-filter %s must be a non-empty regexp string" key))
-  (when (> (length value) bluesky-filter--max-regex-length)
-    (user-error "Pre-filter %s regexp exceeds %d characters"
-                key bluesky-filter--max-regex-length))
-  (when-let* ((unsafe-reason (bluesky-filter--regex-unsafe-p value)))
-    (user-error "Unsafe %s regexp %S: %s" key value unsafe-reason))
-  (condition-case err
-      (string-match-p value "")
-    (invalid-regexp
-     (user-error "Invalid %s regexp %S: %s"
-                 key value (error-message-string err))))
-  value)
-
-(defun bluesky-filter--validate-non-neg-int (key value)
-  "Validate that VALUE is a non-negative integer for KEY."
-  (unless (and (integerp value) (>= value 0))
-    (user-error "Pre-filter %s must be a non-negative integer, got %S"
-                key value))
-  value)
-
 (defun bluesky-filter--validate-confidence (key value context)
   "Validate that VALUE is a confidence number in [0, 1] for KEY in CONTEXT."
   (unless (and (bluesky-filter--finite-number-p value) (<= 0.0 value 1.0))
@@ -329,55 +214,6 @@ Signals a `user-error' with configuration instructions otherwise."
            (list :type 'author :actor actor)))
         (_
          (user-error "Unsupported filter :source type: %S" type))))))
-
-(defun bluesky-filter--validate-pre-filters (pre-filters)
-  "Validate and normalize optional PRE-FILTERS plist."
-  (when pre-filters
-    (unless (bluesky-filter--plist-p pre-filters)
-      (user-error "Filter :pre-filters must be a plist, got %S" pre-filters))
-    (bluesky-filter--check-plist-keys
-     pre-filters
-     '(:exclude-replies :exclude-reposts :require-link
-                        :min-likes :min-text-length
-                        :include-regex :exclude-regex)
-     "pre-filter")
-    (let ((exclude-replies (and (plist-get pre-filters :exclude-replies) t))
-          (exclude-reposts (and (plist-get pre-filters :exclude-reposts) t))
-          (require-link (and (plist-get pre-filters :require-link) t))
-          (min-likes (plist-get pre-filters :min-likes))
-          (min-text-length (plist-get pre-filters :min-text-length))
-          (include-regex (plist-get pre-filters :include-regex))
-          (exclude-regex (plist-get pre-filters :exclude-regex))
-          result)
-      (when exclude-replies
-        (setq result (plist-put result :exclude-replies t)))
-      (when exclude-reposts
-        (setq result (plist-put result :exclude-reposts t)))
-      (when require-link
-        (setq result (plist-put result :require-link t)))
-      (when (plist-member pre-filters :min-likes)
-        (when min-likes
-          (setq result
-                (plist-put result :min-likes
-                           (bluesky-filter--validate-non-neg-int
-                            :min-likes min-likes)))))
-      (when (plist-member pre-filters :min-text-length)
-        (when min-text-length
-          (setq result
-                (plist-put result :min-text-length
-                           (bluesky-filter--validate-non-neg-int
-                            :min-text-length min-text-length)))))
-      (when include-regex
-        (setq result
-              (plist-put result :include-regex
-                         (bluesky-filter--validate-regex
-                          :include-regex include-regex))))
-      (when exclude-regex
-        (setq result
-              (plist-put result :exclude-regex
-                         (bluesky-filter--validate-regex
-                          :exclude-regex exclude-regex))))
-      result)))
 
 (defun bluesky-filter--validate-question (question)
   "Validate and normalize a single QUESTION plist."
@@ -528,11 +364,9 @@ Signals a `user-error' if SPEC violates the schema."
   (unless (and spec (bluesky-filter--plist-p spec))
     (user-error "Filter spec must be a non-empty plist"))
   (bluesky-filter--check-plist-keys
-   spec '(:description :source :pre-filters :questions :combinator) "filter spec")
+   spec '(:description :source :questions :combinator) "filter spec")
   (let* ((description (plist-get spec :description))
          (source (bluesky-filter--validate-source (plist-get spec :source)))
-         (pre-filters (bluesky-filter--validate-pre-filters
-                       (plist-get spec :pre-filters)))
          (raw-questions (plist-get spec :questions))
          (combinator (or (plist-get spec :combinator) 'all))
          seen-names
@@ -553,14 +387,12 @@ Signals a `user-error' if SPEC violates the schema."
       (user-error "Filter :combinator must be `all' or `any', got %S" combinator))
     (append (when description (list :description description))
             (when source (list :source source))
-            (when pre-filters (list :pre-filters pre-filters))
             (when questions (list :questions questions))
             (list :combinator combinator))))
 
 (defun bluesky-filter--rule-signature-normalized (norm-spec)
   "Return a SHA-1 signature string for already-validated NORM-SPEC."
-  (let* ((canonical (list :pre-filters (plist-get norm-spec :pre-filters)
-                          :questions (plist-get norm-spec :questions)
+  (let* ((canonical (list :questions (plist-get norm-spec :questions)
                           :combinator (plist-get norm-spec :combinator)))
          (print-length nil)
          (print-level nil)
@@ -570,11 +402,11 @@ Signals a `user-error' if SPEC violates the schema."
 (defun bluesky-filter-rule-signature (spec)
   "Return a SHA-1 signature string for the filtering rules in SPEC.
 The signature is invariant to `:description' and `:source' and changes
-whenever `:pre-filters', `:questions', or `:combinator' changes."
+whenever `:questions' or `:combinator' changes."
   (bluesky-filter--rule-signature-normalized
    (bluesky-filter-validate-spec spec)))
 
-;;;; Post Serialization & Pre-filters
+;;;; Post Serialization
 
 (defun bluesky-filter--post-effective-embed (post)
   "Return the effective embed plist for POST."
@@ -631,44 +463,6 @@ whenever `:pre-filters', `:questions', or `:combinator' changes."
 
 (defconst bluesky-filter--max-post-state-length 4000
   "Maximum length in characters of `bluesky-filter-post-state' output.")
-
-(defconst bluesky-filter--max-pre-filter-content-length 8000
-  "Maximum length in characters matched by pre-filter regexps.")
-
-(defun bluesky-filter--post-content-text (post)
-  "Extract raw content text from POST without synthetic labels."
-  (let* ((record (plist-get post :record))
-         (author (plist-get post :author))
-         (display (bluesky-filter--sanitize-single-line
-                   (plist-get author :displayName)))
-         (handle (bluesky-filter--sanitize-single-line
-                  (plist-get author :handle)))
-         (text (string-trim (or (plist-get record :text) "")))
-         (external (bluesky-filter--post-external-embed post))
-         (images (bluesky-filter--post-images post))
-         (quotes (bluesky-model-post-quote-posts post))
-         parts)
-    (unless (string-empty-p display)
-      (push display parts))
-    (unless (string-empty-p handle)
-      (push handle parts))
-    (unless (string-empty-p text)
-      (push text parts))
-    (when external
-      (dolist (key '(:title :description :uri))
-        (let ((val (string-trim (or (plist-get external key) ""))))
-          (unless (string-empty-p val)
-            (push val parts)))))
-    (dolist (image images)
-      (let ((alt (string-trim (or (plist-get image :alt) ""))))
-        (unless (string-empty-p alt)
-          (push alt parts))))
-    (dolist (qp quotes)
-      (let* ((qrecord (or (plist-get qp :record) (plist-get qp :value)))
-             (qtext (string-trim (or (plist-get qrecord :text) ""))))
-        (unless (string-empty-p qtext)
-          (push qtext parts))))
-    (string-join (nreverse parts) "\n")))
 
 (defun bluesky-filter-post-state (post)
   "Serialize hydrated Bluesky POST view into plain text for LLM evaluation."
@@ -727,75 +521,6 @@ whenever `:pre-filters', `:questions', or `:combinator' changes."
                              0 (- bluesky-filter--max-post-state-length 3))
                   "...")
         serialized))))
-
-(defun bluesky-filter--post-has-link-p (post)
-  "Return non-nil when POST contains an external embed, link facet, or URL."
-  (let ((record (plist-get post :record)))
-    (or (bluesky-filter--post-external-embed post)
-        (cl-some (lambda (facet)
-                   (cl-some (lambda (feature)
-                              (equal (plist-get feature :$type)
-                                     "app.bsky.richtext.facet#link"))
-                            (append (plist-get facet :features) nil)))
-                 (append (plist-get record :facets) nil))
-        (let ((text (or (plist-get record :text) ""))
-              (case-fold-search t))
-          (string-match-p "https?://" text)))))
-
-(defun bluesky-filter--safe-regex-match-p (regexp text)
-  "Match REGEXP case-insensitively against TEXT.
-Returns t on match, nil on no match, or an error string on failure."
-  (condition-case err
-      (let ((case-fold-search t))
-        (and (string-match-p regexp text) t))
-    (error (error-message-string err))))
-
-(defun bluesky-filter-check-pre-filters (pre-filters post)
-  "Check PRE-FILTERS against POST.
-Returns nil if POST passes all pre-filters, or a rejection reason string."
-  (when pre-filters
-    (let* ((record (plist-get post :record))
-           (text (string-trim (or (plist-get record :text) "")))
-           (likes (or (plist-get post :likeCount) 0))
-           (min-likes (plist-get pre-filters :min-likes))
-           (min-len (plist-get pre-filters :min-text-length))
-           (include-rx (plist-get pre-filters :include-regex))
-           (exclude-rx (plist-get pre-filters :exclude-regex))
-           (content (when (or include-rx exclude-rx)
-                      (let ((raw (bluesky-filter--post-content-text post)))
-                        (if (> (length raw)
-                               bluesky-filter--max-pre-filter-content-length)
-                            (substring
-                             raw 0 bluesky-filter--max-pre-filter-content-length)
-                          raw))))
-           (inc-match (when include-rx
-                        (bluesky-filter--safe-regex-match-p
-                         include-rx content)))
-           (exc-match (when exclude-rx
-                        (bluesky-filter--safe-regex-match-p
-                         exclude-rx content))))
-      (cond
-       ((and (plist-get pre-filters :exclude-replies)
-             (plist-get record :reply))
-        "reply excluded")
-       ((and (plist-get pre-filters :exclude-reposts)
-             (plist-get post :bluesky-filter-repost))
-        "repost excluded")
-       ((and (plist-get pre-filters :require-link)
-             (not (bluesky-filter--post-has-link-p post)))
-        "no link")
-       ((and min-likes (< likes min-likes))
-        (format "likes=%d (< %d)" likes min-likes))
-       ((and min-len (< (length text) min-len))
-        (format "text length=%d (< %d)" (length text) min-len))
-       ((stringp inc-match)
-        (format "include-regex error: %s" inc-match))
-       ((and include-rx (not inc-match))
-        (format "did not match include-regex %S" include-rx))
-       ((stringp exc-match)
-        (format "exclude-regex error: %s" exc-match))
-       ((eq exc-match t)
-        (format "matched exclude-regex %S" exclude-rx))))))
 
 ;;;; LLM Decision Conversion & Evaluation
 
@@ -1179,8 +904,7 @@ Only caches `:stage decision' verdicts for posts with non-empty URI and CID."
   "Evaluate POSTS against already-validated NORM-SPEC and RULE-SIG.
 PROVIDER overrides the decision provider.  When DEFER-CACHE-SAVE is non-nil,
 skip persisting the verdict cache to disk upon completion."
-  (let* ((pre-filters (plist-get norm-spec :pre-filters))
-         (questions (plist-get norm-spec :questions))
+  (let* ((questions (plist-get norm-spec :questions))
          (post-vec (vconcat posts))
          (count (length post-vec))
          (results (make-vector count nil))
@@ -1204,21 +928,12 @@ skip persisting the verdict cache to disk upon completion."
             (cond
              (cached
               (aset results idx (cons post cached)))
-             ((let ((reason (bluesky-filter-check-pre-filters pre-filters post)))
-                (when reason
-                  (aset results idx
-                        (cons post (list :passed nil
-                                         :stage 'pre-filter
-                                         :reason reason
-                                         :summary reason
-                                         :scores nil)))
-                  t)))
              ((null questions)
               (aset results idx
                     (cons post (list :passed t
-                                     :stage 'pre-filter
+                                     :stage 'passthrough
                                      :reason nil
-                                     :summary "pre-filter pass"
+                                     :summary "no questions"
                                      :scores nil))))
              (t
               (push (cons idx post) pending)))))))
@@ -1677,41 +1392,60 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
        :error)
       nil)
     (vui-use-effect (extend-requested)
-      (when (and extend-requested cursor (not loading))
-        (vui-batch
-         (vui-set-state :loading t)
-         (vui-set-state :error nil))
-        (let ((existing-uris
-               (delq nil
-                     (mapcar (lambda (pair) (bluesky--post-uri (car pair)))
-                             evaluated))))
-          (bluesky-filter--future-set-state
-           (bluesky-filter-fetch-filtered-page
-            host handle source spec cursor provider existing-uris)
-           :evaluated
-           (lambda (result)
-             (let* ((live-state (and vui--current-instance
-                                     (vui-instance-state vui--current-instance)))
-                    (cur-evaluated (if live-state
-                                       (plist-get live-state :evaluated)
-                                     evaluated))
-                    (cur-show (if live-state
-                                  (plist-get live-state :show-rejected)
-                                show-rejected))
-                    (cur-pages (or (and live-state
-                                        (plist-get live-state :pages-scanned))
-                                   pages-scanned
-                                   0))
-                    (next-evaluated (bluesky-filter--append-unique-evaluated
-                                     cur-evaluated (plist-get result :evaluated)))
-                    (next-posts (bluesky-filter--derive-posts next-evaluated cur-show)))
-               (vui-batch
-                (vui-set-state :cursor (plist-get result :cursor))
-                (vui-set-state :pages-scanned
-                               (+ cur-pages (or (plist-get result :pages-scanned) 0)))
-                (vui-set-state :posts next-posts))
-               next-evaluated))
-           :error)))
+      (when extend-requested
+        (cond
+         ((and (null cursor) (not loading))
+          (message "No more upstream posts available."))
+         ((and cursor (not loading))
+          (message "Loading more filtered posts...")
+          (vui-batch
+           (vui-set-state :loading t)
+           (vui-set-state :error nil))
+          (let ((existing-uris
+                 (delq nil
+                       (mapcar (lambda (pair) (bluesky--post-uri (car pair)))
+                               evaluated))))
+            (bluesky-filter--future-set-state
+             (bluesky-filter-fetch-filtered-page
+              host handle source spec cursor provider existing-uris)
+             :evaluated
+             (lambda (result)
+               (let* ((live-state (and vui--current-instance
+                                       (vui-instance-state vui--current-instance)))
+                      (cur-evaluated (if live-state
+                                         (plist-get live-state :evaluated)
+                                       evaluated))
+                      (cur-show (if live-state
+                                    (plist-get live-state :show-rejected)
+                                  show-rejected))
+                      (cur-pages (or (and live-state
+                                          (plist-get live-state :pages-scanned))
+                                     pages-scanned
+                                     0))
+                      (next-cursor (plist-get result :cursor))
+                      (scanned (or (plist-get result :pages-scanned) 0))
+                      (next-evaluated (bluesky-filter--append-unique-evaluated
+                                       cur-evaluated (plist-get result :evaluated)))
+                      (next-posts (bluesky-filter--derive-posts next-evaluated cur-show))
+                      (new-passing
+                       (cl-count-if (lambda (pair)
+                                      (and (bluesky--feed-post-new-p (car pair))
+                                           (plist-get (cdr pair) :passed)))
+                                    next-evaluated)))
+                 (vui-batch
+                  (vui-set-state :cursor next-cursor)
+                  (vui-set-state :pages-scanned (+ cur-pages scanned))
+                  (vui-set-state :posts next-posts))
+                 (message "Loaded %d new matching %s (scanned %d %s)%s"
+                          new-passing
+                          (if (= new-passing 1) "post" "posts")
+                          scanned
+                          (if (= scanned 1) "page" "pages")
+                          (if (and (= new-passing 0) next-cursor)
+                              "; press l to scan older posts"
+                            ""))
+                 next-evaluated))
+             :error)))))
       nil)
     (let ((shown-count (if show-rejected total-count passed-count))
           (rejected-count (- total-count passed-count)))
@@ -1745,10 +1479,13 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
                      :spacing 1)
          (unless loading
            (vui-text "No matching posts loaded." :face 'bluesky-muted)))
-       (when cursor
+       (cond
+        ((and loading items)
+         (vui-text "Loading more..." :face 'bluesky-muted))
+        (cursor
          (vui-button "Load more"
            :on-click (lambda ()
-                       (vui-set-state :extend-requested (current-time)))))))))
+                       (vui-set-state :extend-requested (current-time))))))))))
 
 ;;;; Config Helpers & Entry Commands
 

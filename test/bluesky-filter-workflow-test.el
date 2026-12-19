@@ -211,10 +211,6 @@
                            '(:name "Emacs Deep Dives"
                              :rationale "Filter for substantive Emacs posts."
                              :combinator "all"
-                             :pre_filters (:exclude_replies t
-                                           :exclude_reposts :json-false
-                                           :min_likes 0
-                                           :include_regex "[invalid(")
                              :questions
                              [(:name "About Emacs!"
                                :type "bool"
@@ -245,7 +241,7 @@
         (should (equal (plist-get compiled :name) "Emacs Deep Dives"))
         (should (equal (plist-get spec :description) "Substantive Emacs posts"))
         (should (equal (plist-get spec :source) source))
-        (should (equal (plist-get spec :pre-filters) '(:exclude-replies t)))
+        (should-not (plist-member spec :pre-filters))
         (should (= (length questions) 3))
         (should (eq (plist-get (nth 0 questions) :name) 'about-emacs))
         (should (= (plist-get (nth 0 questions) :min-confidence) 1.0))
@@ -297,7 +293,6 @@
                                 '(:name "Emacs Releases"
                                   :rationale "Keep Emacs news."
                                   :combinator "all"
-                                  :pre_filters (:exclude_replies t)
                                   :questions
                                   [(:name "about-emacs"
                                     :type "bool"
@@ -464,20 +459,6 @@
 (ert-deftest bluesky-filter-workflow-parse-json-enforces-size-limit ()
   (let ((oversized (make-string (1+ bluesky-filter-workflow--max-json-chars) ?x)))
     (should-error (bluesky-filter-workflow--parse-json oversized))))
-
-(ert-deftest bluesky-filter-workflow-normalize-pre-filters-ignores-regexes-and-caps-numbers ()
-  (let ((norm (bluesky-filter-workflow--normalize-pre-filters
-               '(:exclude_replies t
-                 :min_likes 5000000
-                 :min_text_length 50000
-                 :include_regex "emacs"
-                 :exclude_regex "spam"))))
-    (should (equal (plist-get norm :exclude-replies) t))
-    (should (= (plist-get norm :min-likes) 1000000))
-    (should (= (plist-get norm :min-text-length) 10000))
-    (should-not (plist-member norm :include-regex))
-    (should-not (plist-member norm :exclude-regex)))
-  (should-not (bluesky-filter-workflow--normalize-pre-filters '("not" "a" "plist"))))
 
 (ert-deftest bluesky-filter-workflow-choice-hardening-and-no-arbitrary-intern ()
   (let* ((unknown-key "never-interned-choice-key-987654321")

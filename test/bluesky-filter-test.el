@@ -79,13 +79,6 @@
   (let* ((spec
           (list :description "Emacs posts"
                 :source '(:type feed :uri "at://did:plc:1/app.bsky.feed.generator/emacs" :title "Emacs")
-                :pre-filters '(:exclude-replies t
-                               :exclude-reposts nil
-                               :require-link t
-                               :min-likes 5
-                               :min-text-length 20
-                               :include-regex "emacs"
-                               :exclude-regex "spam")
                 :questions
                 (list (list :name 'about-emacs
                             :type 'bool
@@ -115,9 +108,7 @@
          (questions (plist-get norm :questions)))
     (should (equal (plist-get norm :description) "Emacs posts"))
     (should (eq (plist-get norm :combinator) 'all))
-    (should (equal (plist-get norm :pre-filters)
-                   '(:exclude-replies t :require-link t :min-likes 5
-                     :min-text-length 20 :include-regex "emacs" :exclude-regex "spam")))
+    (should-not (plist-member norm :pre-filters))
     (let ((q0 (nth 0 questions))
           (q1 (nth 1 questions))
           (q2 (nth 2 questions))
@@ -144,48 +135,18 @@
                    '(:type search :query "elisp" :tags ["emacs" "lisp"])))))
 
 (ert-deftest bluesky-filter-validate-spec-rejects-invalid-inputs ()
-  ;; Empty or non-plist spec, unknown keys
+  ;; Empty or non-plist spec, unknown keys (including removed :pre-filters)
   (should-error (bluesky-filter-validate-spec nil) :type 'user-error)
   (should-error (bluesky-filter-validate-spec '(:unknown 1)) :type 'user-error)
+  (should-error
+   (bluesky-filter-validate-spec '(:pre-filters (:exclude-replies t)))
+   :type 'user-error)
   ;; Duplicate question names
   (should-error
    (bluesky-filter-validate-spec
     '(:questions ((:name dup :type bool :instructions "First")
                   (:name dup :type bool :instructions "Second"))))
    :type 'user-error)
-  ;; Invalid regex, empty regex, too long, backreferences, and ReDoS patterns
-  (should-error
-   (bluesky-filter-validate-spec
-    '(:pre-filters (:include-regex "[unterminated")))
-   :type 'user-error)
-  (should-error
-   (bluesky-filter-validate-spec
-    '(:pre-filters (:exclude-regex "  ")))
-   :type 'user-error)
-  (should-error
-   (bluesky-filter-validate-spec
-    `(:pre-filters (:include-regex ,(make-string 257 ?a))))
-   :type 'user-error)
-  (should-error
-   (bluesky-filter-validate-spec
-    '(:pre-filters (:include-regex "\\(a\\)\\1")))
-   :type 'user-error)
-  (should-error
-   (bluesky-filter-validate-spec
-    '(:pre-filters (:include-regex "a**")))
-   :type 'user-error)
-  (should-error
-   (bluesky-filter-validate-spec
-    '(:pre-filters (:exclude-regex "\\(a+\\)+")))
-   :type 'user-error)
-  (should-error
-   (bluesky-filter-validate-spec
-    '(:pre-filters (:include-regex "\\(a\\|b+\\)*")))
-   :type 'user-error)
-  ;; Safe non-greedy and character-class regexps remain allowed
-  (should (bluesky-filter-validate-spec
-           '(:pre-filters (:include-regex "foo.*?bar"
-                           :exclude-regex "\\(spam\\|scam\\)+[+*?]"))))
   ;; Invalid combinator
   (should-error
    (bluesky-filter-validate-spec
@@ -253,36 +214,26 @@
 (ert-deftest bluesky-filter-rule-signature-invariance-and-sensitivity ()
   (let* ((base '(:description "Desc A"
                  :source (:type timeline)
-                 :pre-filters (:exclude-replies t)
                  :questions ((:name q1 :type bool :instructions "About Emacs?"))
                  :combinator all))
          (same-rules '(:description "Different description"
                        :source (:type feed :uri "at://did:plc:1/app.bsky.feed.generator/test")
-                       :pre-filters (:exclude-replies t)
                        :questions ((:name q1 :type bool :instructions "About Emacs?"))
                        :combinator all))
-         (changed-pre '(:description "Desc A"
-                        :source (:type timeline)
-                        :pre-filters (:exclude-replies t :min-likes 3)
-                        :questions ((:name q1 :type bool :instructions "About Emacs?"))
-                        :combinator all))
          (changed-q '(:description "Desc A"
                       :source (:type timeline)
-                      :pre-filters (:exclude-replies t)
                       :questions ((:name q1 :type bool :instructions "About Lisp?"))
                       :combinator all))
          (changed-comb '(:description "Desc A"
                          :source (:type timeline)
-                         :pre-filters (:exclude-replies t)
                          :questions ((:name q1 :type bool :instructions "About Emacs?"))
                          :combinator any))
          (sig-base (bluesky-filter-rule-signature base)))
     (should (equal sig-base (bluesky-filter-rule-signature same-rules)))
-    (should-not (equal sig-base (bluesky-filter-rule-signature changed-pre)))
     (should-not (equal sig-base (bluesky-filter-rule-signature changed-q)))
     (should-not (equal sig-base (bluesky-filter-rule-signature changed-comb)))))
 
-;;;; Post State Serialization & Pre-filters
+;;;; Post State Serialization
 
 (ert-deftest bluesky-filter-post-state-formats-all-components ()
   ;; Direct external embed + images + metadata
@@ -354,63 +305,6 @@
                             tricky-state))
     (should (string-match-p "^Metadata: likes=1," tricky-state))
     (should (<= (length huge-state) 4000))))
-
-(ert-deftest bluesky-filter-check-pre-filters-evaluates-all-clauses ()
-  (let ((reply-post (bluesky-filter-test--make-post "at://r" :reply-p t :text "Reply"))
-        (repost-post (bluesky-filter-test--make-post "at://rp" :repost-p t :text "Repost"))
-        (plain-post (bluesky-filter-test--make-post "at://plain" :text "Short" :likes 2))
-        (ext-post (bluesky-filter-test--make-post
-                   "at://ext"
-                   :text "Interesting read about Emacs Lisp"
-                   :likes 10
-                   :embed (list :external (list :uri "https://example.com" :title "Read"))))
-        (facet-post (bluesky-filter-test--make-post
-                     "at://facet"
-                     :text "Click here"
-                     :facets (vector (list :features
-                                           (vector (list :$type "app.bsky.richtext.facet#link"
-                                                         :uri "https://example.org"))))))
-        (url-post (bluesky-filter-test--make-post
-                   "at://url"
-                   :text "See https://gnu.org for details")))
-    ;; :exclude-replies
-    (should (stringp (bluesky-filter-check-pre-filters '(:exclude-replies t) reply-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:exclude-replies t) plain-post))
-    ;; :exclude-reposts
-    (should (stringp (bluesky-filter-check-pre-filters '(:exclude-reposts t) repost-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:exclude-reposts t) plain-post))
-    ;; :require-link (external embed, link facet, URL in text)
-    (should (stringp (bluesky-filter-check-pre-filters '(:require-link t) plain-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:require-link t) ext-post))
-    (should-not (bluesky-filter-check-pre-filters '(:require-link t) facet-post))
-    (should-not (bluesky-filter-check-pre-filters '(:require-link t) url-post))
-    ;; :min-likes
-    (should (stringp (bluesky-filter-check-pre-filters '(:min-likes 5) plain-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:min-likes 5) ext-post))
-    ;; :min-text-length
-    (should (stringp (bluesky-filter-check-pre-filters '(:min-text-length 10) plain-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:min-text-length 10) ext-post))
-    ;; :include-regex & :exclude-regex (case-insensitive over actual content, not labels)
-    (should (stringp (bluesky-filter-check-pre-filters '(:include-regex "EMACS") plain-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:include-regex "EMACS") ext-post))
-    (should (stringp (bluesky-filter-check-pre-filters '(:exclude-regex "INTERESTING") ext-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:exclude-regex "spam") ext-post))
-    ;; Must NOT match synthetic boilerplate labels like Author: or Metadata: or likes=
-    (should (stringp (bluesky-filter-check-pre-filters '(:include-regex "Metadata:") plain-post)))
-    (should (stringp (bluesky-filter-check-pre-filters '(:include-regex "likes=") plain-post)))
-    (should (stringp (bluesky-filter-check-pre-filters '(:include-regex "Author:") plain-post)))
-    (should-not (bluesky-filter-check-pre-filters '(:exclude-regex "reply=no") plain-post))
-    ;; Uppercase URL scheme still satisfies :require-link
-    (should-not (bluesky-filter-check-pre-filters
-                 '(:require-link t)
-                 (bluesky-filter-test--make-post "at://upper-url" :text "HTTPS://EXAMPLE.COM")))
-    ;; Regex content cap (8000 chars) and graceful handling of invalid regexp
-    (let ((long-post (bluesky-filter-test--make-post
-                      "at://long"
-                      :text (concat (make-string 8050 ?a) " needle"))))
-      (should (stringp (bluesky-filter-check-pre-filters '(:include-regex "needle") long-post)))
-      (should (stringp (bluesky-filter-check-pre-filters '(:include-regex "[unterminated") plain-post)))
-      (should (stringp (bluesky-filter-check-pre-filters '(:exclude-regex "[unterminated") plain-post))))))
 
 ;;;; Decision Evaluation
 
@@ -570,22 +464,22 @@
            (post-no-cid (list :uri "at://nocid" :cid nil :record '(:text "No cid")))
            (post-empty-cid (list :uri "at://emptycid" :cid "" :record '(:text "Empty cid")))
            (verdict '(:passed t :stage decision :reason nil :summary "ok" :scores ((q . 0.9) (kind . article))))
-           (pre-verdict '(:passed nil :stage pre-filter :reason "min-likes" :summary "min-likes" :scores nil))
+           (pass-verdict '(:passed t :stage passthrough :reason nil :summary "no questions" :scores nil))
            (err-verdict '(:passed nil :stage error :reason "boom" :summary "error" :scores nil)))
       ;; CID match vs CID change
       (bluesky-filter--cache-put sig post-v1 verdict)
-      ;; :stage 'error and :stage 'pre-filter must NOT overwrite or cache
+      ;; :stage 'error and :stage 'passthrough must NOT overwrite or cache
       (bluesky-filter--cache-put sig post-v1 err-verdict)
-      (bluesky-filter--cache-put sig post-v1 pre-verdict)
+      (bluesky-filter--cache-put sig post-v1 pass-verdict)
       (let ((hit (bluesky-filter--cache-get sig post-v1)))
         (should hit)
         (should (eq (plist-get hit :passed) t))
         (should (equal (plist-get hit :summary) "ok"))
         (should (equal (plist-get hit :scores) '((q . 0.9) (kind . article)))))
       (should-not (bluesky-filter--cache-get sig post-v2))
-      ;; Error / pre-filter entries for a fresh post are never cached
+      ;; Error / passthrough entries for a fresh post are never cached
       (bluesky-filter--cache-put sig post-v2 err-verdict)
-      (bluesky-filter--cache-put sig post-v2 pre-verdict)
+      (bluesky-filter--cache-put sig post-v2 pass-verdict)
       (should-not (bluesky-filter--cache-get sig post-v2))
       ;; Non-nil, non-empty CID is strictly required
       (bluesky-filter--cache-put sig post-no-cid verdict)
@@ -620,27 +514,17 @@
       (should-not (file-exists-p bluesky-filter-cache-file))
       (should-not (bluesky-filter--cache-get sig post-v1))))
 
-  ;; Decision-only caching: pre-filters (:exclude-reposts / :min-likes) re-evaluate cleanly
+  ;; Decision-only caching: passthrough (empty :questions) passes without caching
   (bluesky-filter-test--with-temp-cache
-    (let* ((spec (bluesky-filter-validate-spec
-                  '(:pre-filters (:exclude-reposts t :min-likes 5) :questions nil)))
-           (post-repost (bluesky-filter-test--make-post "at://dyn" :cid "cid-d" :repost-p t :likes 10))
-           (post-orig-low (bluesky-filter-test--make-post "at://dyn" :cid "cid-d" :repost-p nil :likes 2))
-           (post-orig-high (bluesky-filter-test--make-post "at://dyn" :cid "cid-d" :repost-p nil :likes 10)))
-      (let ((res1 (futur-blocking-wait-to-get-result
-                   (bluesky-filter-evaluate-posts spec (list post-repost)))))
-        (should-not (plist-get (cdar res1) :passed))
-        (should (eq (plist-get (cdar res1) :stage) 'pre-filter))
-        (should (or (null bluesky-filter--cache)
-                    (= (hash-table-count bluesky-filter--cache) 0))))
-      (let ((res2 (futur-blocking-wait-to-get-result
-                   (bluesky-filter-evaluate-posts spec (list post-orig-low)))))
-        (should-not (plist-get (cdar res2) :passed)))
-      (let ((res3 (futur-blocking-wait-to-get-result
-                   (bluesky-filter-evaluate-posts spec (list post-orig-high)))))
-        (should (eq (plist-get (cdar res3) :passed) t))
-        (should (or (null bluesky-filter--cache)
-                    (= (hash-table-count bluesky-filter--cache) 0))))))
+    (let* ((spec (bluesky-filter-validate-spec '(:questions nil)))
+           (post (bluesky-filter-test--make-post "at://dyn" :cid "cid-d" :likes 10))
+           (res (futur-blocking-wait-to-get-result
+                 (bluesky-filter-evaluate-posts spec (list post)))))
+      (should (eq (plist-get (cdar res) :passed) t))
+      (should (eq (plist-get (cdar res) :stage) 'passthrough))
+      (should (equal (plist-get (cdar res) :summary) "no questions"))
+      (should (or (null bluesky-filter--cache)
+                  (= (hash-table-count bluesky-filter--cache) 0)))))
 
   ;; Corrupt / malformed sexp cache file recovery
   (bluesky-filter-test--with-temp-cache
@@ -657,7 +541,7 @@
     (cl-letf (((symbol-function 'display-warning) #'ignore))
       (should (hash-table-p (bluesky-filter--ensure-cache)))
       (should (= (hash-table-count bluesky-filter--cache) 0)))
-    ;; Malformed entries (bad timestamp, non-string summary, pre-filter stage, etc.) are rejected
+    ;; Malformed entries (bad timestamp, non-string summary, non-decision stage, etc.) are rejected
     (setq bluesky-filter--cache nil
           bluesky-filter--cache-loaded-file nil)
     (with-temp-file bluesky-filter-cache-file
@@ -666,7 +550,7 @@
           :reason nil :summary "ok" :scores nil :timestamp "nope")
          ("s\0at://bad-sum" :cid "c2" :passed t :stage decision
           :reason nil :summary 123 :scores nil :timestamp 1.0)
-         ("s\0at://bad-stage" :cid "c3" :passed t :stage pre-filter
+         ("s\0at://bad-stage" :cid "c3" :passed t :stage passthrough
           :reason nil :summary "ok" :scores nil :timestamp 1.0)
          ("s\0at://bad-pass" :cid "c4" :passed "yes" :stage decision
           :reason nil :summary "ok" :scores nil :timestamp 1.0)
@@ -703,11 +587,9 @@
   (bluesky-filter-test--with-temp-cache
     (let* ((provider (make-bluesky-filter-test-provider :caps '(decision)))
            (spec (bluesky-filter-validate-spec
-                  '(:pre-filters (:exclude-replies t)
-                    :questions ((:name keep :type bool :instructions "Keep?")))))
+                  '(:questions ((:name keep :type bool :instructions "Keep?")))))
            (sig (bluesky-filter-rule-signature spec))
            (p-cached (bluesky-filter-test--make-post "at://cached" :text "Cached"))
-           (p-reply (bluesky-filter-test--make-post "at://reply" :reply-p t :text "Reply"))
            (p-1 (bluesky-filter-test--make-post "at://p1" :text "Post 1"))
            (p-err-cb (bluesky-filter-test--make-post "at://perr" :text "Post err-cb"))
            (p-throw (bluesky-filter-test--make-post "at://pthrow" :text "Post throw"))
@@ -733,7 +615,7 @@
                      nil)))))
         (let ((fut (bluesky-filter-evaluate-posts
                     spec
-                    (list p-cached p-reply p-1 p-err-cb p-throw p-2 p-3)
+                    (list p-cached p-1 p-err-cb p-throw p-2 p-3)
                     provider)))
           ;; First dispatch happens immediately up to concurrency=2; p-throw was
           ;; synchronous so p-2 is pulled in immediately after.
@@ -749,22 +631,20 @@
                          (list (cons 'keep
                                      (make-llm-decision-bool :confidence 0.9)))))))
           (let ((results (futur-blocking-wait-to-get-result fut)))
-            ;; Cache hit and pre-filter reject never called llm-decide-async
+            ;; Cache hit never called llm-decide-async
             (should-not (cl-some (lambda (s) (string-match-p "Text: Cached" s)) called-states))
-            (should-not (cl-some (lambda (s) (string-match-p "Text: Reply" s)) called-states))
             (should (<= max-in-flight 2))
             ;; Input order preserved
             (should (equal (mapcar (lambda (pair) (plist-get (car pair) :uri)) results)
-                           '("at://cached" "at://reply" "at://p1" "at://perr"
+                           '("at://cached" "at://p1" "at://perr"
                              "at://pthrow" "at://p2" "at://p3")))
             ;; Verdicts & error isolation
             (should (eq (plist-get (cdr (nth 0 results)) :passed) t))
-            (should (eq (plist-get (cdr (nth 1 results)) :stage) 'pre-filter))
-            (should (eq (plist-get (cdr (nth 2 results)) :passed) t))
+            (should (eq (plist-get (cdr (nth 1 results)) :passed) t))
+            (should (eq (plist-get (cdr (nth 2 results)) :stage) 'error))
             (should (eq (plist-get (cdr (nth 3 results)) :stage) 'error))
-            (should (eq (plist-get (cdr (nth 4 results)) :stage) 'error))
+            (should (eq (plist-get (cdr (nth 4 results)) :passed) t))
             (should (eq (plist-get (cdr (nth 5 results)) :passed) t))
-            (should (eq (plist-get (cdr (nth 6 results)) :passed) t))
             ;; Error verdicts are NOT cached; passing ones ARE cached
             (should-not (bluesky-filter--cache-get sig p-err-cb))
             (should-not (bluesky-filter--cache-get sig p-throw))
@@ -800,167 +680,175 @@
 ;;;; Upstream Auto-Backfill
 
 (ert-deftest bluesky-filter-fetch-filtered-page-backfill-dedup-and-stop-conditions ()
-  (let* ((spec (bluesky-filter-validate-spec
-                '(:pre-filters (:min-likes 10) :questions nil)))
+  (let* ((provider (make-bluesky-filter-test-provider :caps '(decision)))
+         (spec (bluesky-filter-validate-spec
+                '(:questions ((:name keep :type bool :instructions "Keep?")))))
          (p1 (bluesky-filter-test--make-post "at://1" :likes 15))
          (p2 (bluesky-filter-test--make-post "at://2" :likes 2))
          (p3 (bluesky-filter-test--make-post "at://3" :likes 20))
          (p4 (bluesky-filter-test--make-post "at://4" :likes 30))
          (p5 (bluesky-filter-test--make-post "at://5" :likes 40)))
-    ;; 1. Stops once target-page-size is reached and deduplicates URIs across pages
-    (bluesky-filter-test--with-temp-cache
-      (let ((bluesky-filter-target-page-size 2)
-            (bluesky-filter-max-pages 5)
-            (calls 0))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s cursor &optional _limit)
-                     (cl-incf calls)
-                     (pcase cursor
-                       ('nil (futur-done (list :cursor "c2" :posts (list p1 p2))))
-                       ("c2" (futur-done (list :cursor "c3" :posts (list p1 p3 p4))))
-                       (_ (futur-done (list :cursor "c4" :posts (list p5))))))))
-          (let* ((res (futur-blocking-wait-to-get-result
-                       (bluesky-filter-fetch-filtered-page
-                        "bsky.social" "me.test" '(:type timeline) spec)))
-                 (uris (mapcar (lambda (pair) (plist-get (car pair) :uri))
-                               (plist-get res :evaluated))))
-            (should (= calls 2))
-            (should (= (plist-get res :pages-scanned) 2))
-            (should (equal (plist-get res :cursor) "c3"))
-            ;; at://1 was deduplicated on page 2
-            (should (equal uris '("at://1" "at://2" "at://3" "at://4")))))))
+    (cl-letf (((symbol-function 'llm-decide-async)
+               (lambda (_prov _qs state ok-cb _err-cb)
+                 (let ((conf (if (string-match-p "likes=\\([1-9][0-9]+\\)" state)
+                                 0.9
+                               0.1)))
+                   (funcall ok-cb
+                            (list (cons 'keep (make-llm-decision-bool :confidence conf)))))
+                 nil)))
+      ;; 1. Stops once target-page-size is reached and deduplicates URIs across pages
+      (bluesky-filter-test--with-temp-cache
+        (let ((bluesky-filter-target-page-size 2)
+              (bluesky-filter-max-pages 5)
+              (calls 0))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s cursor &optional _limit)
+                       (cl-incf calls)
+                       (pcase cursor
+                         ('nil (futur-done (list :cursor "c2" :posts (list p1 p2))))
+                         ("c2" (futur-done (list :cursor "c3" :posts (list p1 p3 p4))))
+                         (_ (futur-done (list :cursor "c4" :posts (list p5))))))))
+            (let* ((res (futur-blocking-wait-to-get-result
+                         (bluesky-filter-fetch-filtered-page
+                          "bsky.social" "me.test" '(:type timeline) spec nil provider)))
+                   (uris (mapcar (lambda (pair) (plist-get (car pair) :uri))
+                                 (plist-get res :evaluated))))
+              (should (= calls 2))
+              (should (= (plist-get res :pages-scanned) 2))
+              (should (equal (plist-get res :cursor) "c3"))
+              ;; at://1 was deduplicated on page 2
+              (should (equal uris '("at://1" "at://2" "at://3" "at://4")))))))
 
-    ;; 2. Stops at bluesky-filter-max-pages
-    (bluesky-filter-test--with-temp-cache
-      (let ((bluesky-filter-target-page-size 10)
-            (bluesky-filter-max-pages 2)
-            (calls 0))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s _cursor &optional _limit)
-                     (cl-incf calls)
-                     (futur-done
-                      (list :cursor (format "c%d" calls)
-                            :posts (list (bluesky-filter-test--make-post
-                                          (format "at://mp-%d" calls)
-                                          :likes 1)))))))
-          (let ((res (futur-blocking-wait-to-get-result
-                      (bluesky-filter-fetch-filtered-page
-                       "bsky.social" "me.test" '(:type timeline) spec))))
-            (should (= calls 2))
-            (should (= (plist-get res :pages-scanned) 2))))))
+      ;; 2. Stops at bluesky-filter-max-pages
+      (bluesky-filter-test--with-temp-cache
+        (let ((bluesky-filter-target-page-size 10)
+              (bluesky-filter-max-pages 2)
+              (calls 0))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s _cursor &optional _limit)
+                       (cl-incf calls)
+                       (futur-done
+                        (list :cursor (format "c%d" calls)
+                              :posts (list (bluesky-filter-test--make-post
+                                            (format "at://mp-%d" calls)
+                                            :likes 1)))))))
+            (let ((res (futur-blocking-wait-to-get-result
+                        (bluesky-filter-fetch-filtered-page
+                         "bsky.social" "me.test" '(:type timeline) spec nil provider))))
+              (should (= calls 2))
+              (should (= (plist-get res :pages-scanned) 2))))))
 
-    ;; 3. Stops on nil cursor
-    (bluesky-filter-test--with-temp-cache
-      (let ((bluesky-filter-target-page-size 10)
-            (bluesky-filter-max-pages 5)
-            (calls 0))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s _cursor &optional _limit)
-                     (cl-incf calls)
-                     (futur-done (list :cursor nil :posts (list p1))))))
-          (let ((res (futur-blocking-wait-to-get-result
-                      (bluesky-filter-fetch-filtered-page
-                       "bsky.social" "me.test" '(:type timeline) spec))))
-            (should (= calls 1))
-            (should-not (plist-get res :cursor))))))
+      ;; 3. Stops on nil cursor
+      (bluesky-filter-test--with-temp-cache
+        (let ((bluesky-filter-target-page-size 10)
+              (bluesky-filter-max-pages 5)
+              (calls 0))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s _cursor &optional _limit)
+                       (cl-incf calls)
+                       (futur-done (list :cursor nil :posts (list p1))))))
+            (let ((res (futur-blocking-wait-to-get-result
+                        (bluesky-filter-fetch-filtered-page
+                         "bsky.social" "me.test" '(:type timeline) spec nil provider))))
+              (should (= calls 1))
+              (should-not (plist-get res :cursor))))))
 
-    ;; 4. Stops on repeated cursor and clears returned :cursor
-    (bluesky-filter-test--with-temp-cache
-      (let ((bluesky-filter-target-page-size 10)
-            (bluesky-filter-max-pages 5)
-            (calls 0))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s _cursor &optional _limit)
-                     (cl-incf calls)
-                     (futur-done (list :cursor "same" :posts (list p1))))))
-          (let ((res (futur-blocking-wait-to-get-result
-                      (bluesky-filter-fetch-filtered-page
-                       "bsky.social" "me.test" '(:type timeline) spec "same"))))
-            (should (= calls 1))
-            (should-not (plist-get res :cursor))))))
+      ;; 4. Stops on repeated cursor and clears returned :cursor
+      (bluesky-filter-test--with-temp-cache
+        (let ((bluesky-filter-target-page-size 10)
+              (bluesky-filter-max-pages 5)
+              (calls 0))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s _cursor &optional _limit)
+                       (cl-incf calls)
+                       (futur-done (list :cursor "same" :posts (list p1))))))
+            (let ((res (futur-blocking-wait-to-get-result
+                        (bluesky-filter-fetch-filtered-page
+                         "bsky.social" "me.test" '(:type timeline) spec "same" provider))))
+              (should (= calls 1))
+              (should-not (plist-get res :cursor))))))
 
-    ;; 5. Stops on cyclic cursor (c1 -> c2 -> c1) and empty cursor "" -> :cursor nil
-    (bluesky-filter-test--with-temp-cache
-      (let ((bluesky-filter-target-page-size 10)
-            (bluesky-filter-max-pages 5)
-            (calls 0))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s cursor &optional _limit)
-                     (cl-incf calls)
-                     (pcase cursor
-                       ('nil (futur-done (list :cursor "c1" :posts (list p1))))
-                       ("c1" (futur-done (list :cursor "c2" :posts (list p2))))
-                       ("c2" (futur-done (list :cursor "c1" :posts (list p3))))))))
-          (let ((res (futur-blocking-wait-to-get-result
-                      (bluesky-filter-fetch-filtered-page
-                       "bsky.social" "me.test" '(:type timeline) spec))))
-            (should (= calls 3))
-            (should-not (plist-get res :cursor))))))
+      ;; 5. Stops on cyclic cursor (c1 -> c2 -> c1) and empty cursor "" -> :cursor nil
+      (bluesky-filter-test--with-temp-cache
+        (let ((bluesky-filter-target-page-size 10)
+              (bluesky-filter-max-pages 5)
+              (calls 0))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s cursor &optional _limit)
+                       (cl-incf calls)
+                       (pcase cursor
+                         ('nil (futur-done (list :cursor "c1" :posts (list p1))))
+                         ("c1" (futur-done (list :cursor "c2" :posts (list p2))))
+                         ("c2" (futur-done (list :cursor "c1" :posts (list p3))))))))
+            (let ((res (futur-blocking-wait-to-get-result
+                        (bluesky-filter-fetch-filtered-page
+                         "bsky.social" "me.test" '(:type timeline) spec nil provider))))
+              (should (= calls 3))
+              (should-not (plist-get res :cursor))))))
 
-    (bluesky-filter-test--with-temp-cache
-      (let ((bluesky-filter-target-page-size 10)
-            (bluesky-filter-max-pages 5)
-            (calls 0))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s _cursor &optional _limit)
-                     (cl-incf calls)
-                     (futur-done (list :cursor "" :posts (list p1))))))
-          (let ((res (futur-blocking-wait-to-get-result
-                      (bluesky-filter-fetch-filtered-page
-                       "bsky.social" "me.test" '(:type timeline) spec))))
-            (should (= calls 1))
-            (should-not (plist-get res :cursor))))))
+      (bluesky-filter-test--with-temp-cache
+        (let ((bluesky-filter-target-page-size 10)
+              (bluesky-filter-max-pages 5)
+              (calls 0))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s _cursor &optional _limit)
+                       (cl-incf calls)
+                       (futur-done (list :cursor "" :posts (list p1))))))
+            (let ((res (futur-blocking-wait-to-get-result
+                        (bluesky-filter-fetch-filtered-page
+                         "bsky.social" "me.test" '(:type timeline) spec nil provider))))
+              (should (= calls 1))
+              (should-not (plist-get res :cursor))))))
 
-    ;; 6. Respects caller-provided seen-uris so overlaps don't satisfy target-size
-    (bluesky-filter-test--with-temp-cache
-      (let ((bluesky-filter-target-page-size 1)
-            (bluesky-filter-max-pages 5)
-            (calls 0))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s cursor &optional _limit)
-                     (cl-incf calls)
-                     (if (null cursor)
-                         (futur-done (list :cursor "c2" :posts (list p1)))
-                       (futur-done (list :cursor "c3" :posts (list p3)))))))
-          (let* ((res (futur-blocking-wait-to-get-result
-                       (bluesky-filter-fetch-filtered-page
-                        "bsky.social" "me.test" '(:type timeline) spec
-                        nil nil (list "at://1"))))
-                 (uris (mapcar (lambda (pair) (plist-get (car pair) :uri))
-                               (plist-get res :evaluated))))
-            (should (= calls 2))
-            (should (equal uris '("at://3")))
-            (should (equal (plist-get res :cursor) "c3"))))))
+      ;; 6. Respects caller-provided seen-uris so overlaps don't satisfy target-size
+      (bluesky-filter-test--with-temp-cache
+        (let ((bluesky-filter-target-page-size 1)
+              (bluesky-filter-max-pages 5)
+              (calls 0))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s cursor &optional _limit)
+                       (cl-incf calls)
+                       (if (null cursor)
+                           (futur-done (list :cursor "c2" :posts (list p1)))
+                         (futur-done (list :cursor "c3" :posts (list p3)))))))
+            (let* ((res (futur-blocking-wait-to-get-result
+                         (bluesky-filter-fetch-filtered-page
+                          "bsky.social" "me.test" '(:type timeline) spec
+                          nil provider (list "at://1"))))
+                   (uris (mapcar (lambda (pair) (plist-get (car pair) :uri))
+                                 (plist-get res :evaluated))))
+              (should (= calls 2))
+              (should (equal uris '("at://3")))
+              (should (equal (plist-get res :cursor) "c3"))))))
 
-    ;; 7. Defers disk cache save during multi-page backfill and flushes once at the end
-    (bluesky-filter-test--with-temp-cache
-      (let* ((provider (make-bluesky-filter-test-provider :caps '(decision)))
-             (q-spec (bluesky-filter-validate-spec
-                      '(:questions ((:name keep :type bool :instructions "Keep?")))))
-             (bluesky-filter-target-page-size 2)
-             (bluesky-filter-max-pages 5)
-             (save-calls 0)
-             (orig-save (symbol-function 'bluesky-filter--cache-save)))
-        (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
-                   (lambda (_h _u _s cursor &optional _limit)
-                     (pcase cursor
-                       ('nil (futur-done (list :cursor "c2" :posts (list p1))))
-                       ("c2" (futur-done (list :cursor "c3" :posts (list p3)))))))
-                  ((symbol-function 'llm-decide-async)
-                   (lambda (_prov _qs _state ok-cb _err-cb)
-                     (funcall ok-cb
-                              (list (cons 'keep (make-llm-decision-bool :confidence 0.9))))
-                     nil))
-                  ((symbol-function 'bluesky-filter--cache-save)
-                   (lambda ()
-                     (cl-incf save-calls)
-                     (funcall orig-save))))
-          (let ((res (futur-blocking-wait-to-get-result
-                      (bluesky-filter-fetch-filtered-page
-                       "bsky.social" "me.test" '(:type timeline) q-spec nil provider))))
-            (should (= (plist-get res :pages-scanned) 2))
-            (should (= save-calls 1))
-            (should (file-exists-p bluesky-filter-cache-file))))))))
+      ;; 7. Defers disk cache save during multi-page backfill and flushes once at the end
+      (bluesky-filter-test--with-temp-cache
+        (let* ((q-spec (bluesky-filter-validate-spec
+                        '(:questions ((:name keep :type bool :instructions "Keep?")))))
+               (bluesky-filter-target-page-size 2)
+               (bluesky-filter-max-pages 5)
+               (save-calls 0)
+               (orig-save (symbol-function 'bluesky-filter--cache-save)))
+          (cl-letf (((symbol-function 'bluesky-filter-fetch-source-page)
+                     (lambda (_h _u _s cursor &optional _limit)
+                       (pcase cursor
+                         ('nil (futur-done (list :cursor "c2" :posts (list p1))))
+                         ("c2" (futur-done (list :cursor "c3" :posts (list p3)))))))
+                    ((symbol-function 'llm-decide-async)
+                     (lambda (_prov _qs _state ok-cb _err-cb)
+                       (funcall ok-cb
+                                (list (cons 'keep (make-llm-decision-bool :confidence 0.9))))
+                       nil))
+                    ((symbol-function 'bluesky-filter--cache-save)
+                     (lambda ()
+                       (cl-incf save-calls)
+                       (funcall orig-save))))
+            (let ((res (futur-blocking-wait-to-get-result
+                        (bluesky-filter-fetch-filtered-page
+                         "bsky.social" "me.test" '(:type timeline) q-spec nil provider))))
+              (should (= (plist-get res :pages-scanned) 2))
+              (should (= save-calls 1))
+              (should (file-exists-p bluesky-filter-cache-file)))))))))
 
 (ert-deftest bluesky-filter-fetch-source-page-handles-all-sources-and-reposts ()
   (let* ((repost-post (bluesky-filter-test--make-post "at://rp" :text "Reposted"))
@@ -1012,8 +900,9 @@
 
 (ert-deftest bluesky-filter-open-spec-and-toggle-rejected ()
   (bluesky-filter-test--with-temp-cache
-    (let* ((spec (bluesky-filter-validate-spec
-                  '(:pre-filters (:min-likes 10) :questions nil)))
+    (let* ((provider (make-bluesky-filter-test-provider :caps '(decision)))
+           (spec (bluesky-filter-validate-spec
+                  '(:questions ((:name keep :type bool :instructions "Keep?")))))
            (pass-post (bluesky-filter-test--make-post
                        "at://pass" :handle "alice.test" :text "Passing post" :likes 25))
            (fail-post (bluesky-filter-test--make-post
@@ -1028,11 +917,11 @@
                           :pages-scanned 1
                           :evaluated
                           (list (cons pass-post
-                                      '(:passed t :stage pre-filter :reason nil
-                                        :summary "pre-filter pass" :scores nil))
+                                      '(:passed t :stage decision :reason nil
+                                        :summary "keep=0.95" :scores ((keep . 0.95))))
                                 (cons fail-post
-                                      '(:passed nil :stage pre-filter :reason "likes=1 (< 10)"
-                                        :summary "likes=1 (< 10)" :scores nil)))))))
+                                      '(:passed nil :stage decision :reason "keep=0.10 (< 0.70)"
+                                        :summary "keep=0.10" :scores ((keep . 0.10)))))))))
                 ((symbol-function 'pop-to-buffer) #'ignore))
         (unwind-protect
             (progn
@@ -1041,7 +930,8 @@
                           '(:type timeline)
                           spec
                           "bsky.social"
-                          '(:handle "me.test")))
+                          '(:handle "me.test")
+                          provider))
               (with-current-buffer (vui-instance-buffer root)
                 (let ((deadline (+ (float-time) 2.0)))
                   (while (and (< (float-time) deadline)
@@ -1067,7 +957,7 @@
                 (let ((shown-text (buffer-string)))
                   (should (string-match-p "\\[PASS\\]" shown-text))
                   (should (string-match-p "Passing post" shown-text))
-                  (should (string-match-p "\\[REJECTED\\] likes=1 (< 10)" shown-text))
+                  (should (string-match-p "\\[REJECTED\\] keep=0\\.10 (< 0\\.70)" shown-text))
                   (should (string-match-p "Rejected post" shown-text)))
                 ;; Toggle back off via bound key command
                 (call-interactively (key-binding (kbd "F")))
@@ -1132,7 +1022,7 @@
                  (list :cursor nil
                        :pages-scanned 1
                        :evaluated (list (cons fresh-post
-                                              '(:passed t :stage pre-filter :reason nil
+                                              '(:passed t :stage passthrough :reason nil
                                                 :summary "ok" :scores nil)))))
                 (let ((deadline (+ (float-time) 2.0)))
                   (while (and (< (float-time) deadline)
@@ -1145,7 +1035,7 @@
                  (list :cursor nil
                        :pages-scanned 5
                        :evaluated (list (cons stale-post
-                                              '(:passed t :stage pre-filter :reason nil
+                                              '(:passed t :stage passthrough :reason nil
                                                 :summary "stale" :scores nil)))))
                 (accept-process-output nil 0.05)
                 (vui-flush-sync)
@@ -1157,9 +1047,136 @@
           (when (and root (buffer-live-p (vui-instance-buffer root)))
             (kill-buffer (vui-instance-buffer root))))))))
 
+(ert-deftest bluesky-filter-timeline-feed-extend-pagination ()
+  (bluesky-filter-test--with-temp-cache
+    (let* ((spec (bluesky-filter-validate-spec '(:questions nil)))
+           (p1 (bluesky-filter-test--make-post
+                "at://p1" :handle "alice.test" :text "Page 1 post"))
+           (p2 (bluesky-filter-test--make-post
+                "at://p2" :handle "bob.test" :text "Page 2 post"))
+           (p3 (bluesky-filter-test--make-post
+                "at://p3" :handle "carol.test" :text "Page 2 rejected"))
+           (fetch-calls nil)
+           (messages nil)
+           (pending-fut nil)
+           root)
+      (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
+                 (lambda (_h _u _s _spec &optional cursor _p seen-uris)
+                   (push (list :cursor cursor :seen-uris seen-uris) fetch-calls)
+                   (if (null cursor)
+                       (futur-done
+                        (list :cursor "cursor-2"
+                              :pages-scanned 1
+                              :evaluated
+                              (list (cons p1
+                                          '(:passed t :stage passthrough :reason nil
+                                            :summary "no questions" :scores nil)))))
+                     (setq pending-fut (futur-new (lambda (_f) nil)))
+                     pending-fut)))
+                ((symbol-function 'pop-to-buffer) #'ignore)
+                ((symbol-function 'message)
+                 (lambda (fmt &rest args)
+                   (push (apply #'format fmt args) messages))))
+        (unwind-protect
+            (progn
+              (setq root (bluesky-filter-open-spec
+                          "Paginated Feed"
+                          '(:type timeline)
+                          spec
+                          "bsky.social"
+                          '(:handle "me.test")))
+              (with-current-buffer (vui-instance-buffer root)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (let ((st (vui-instance-state root)))
+                                (or (plist-get st :loading)
+                                    (null (plist-get st :items)))))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                ;; Initial load populated page 1 and set :cursor
+                (should (= (length fetch-calls) 1))
+                (should (equal (plist-get (vui-instance-state root) :cursor) "cursor-2"))
+                (should (= (plist-get (vui-instance-state root) :pages-scanned) 1))
+                (should (string-match-p "Page 1 post" (buffer-string)))
+                (should (string-match-p "Load more" (buffer-string)))
+                ;; Pressing l (`bluesky-feed-extend') fetches the next cursor and shows "Loading more..."
+                (setq messages nil)
+                (should (eq (key-binding (kbd "l")) #'bluesky-feed-extend))
+                (bluesky-feed-extend)
+                (vui-flush-sync)
+                (vui-flush-sync)
+                (should (= (length fetch-calls) 2))
+                (should (equal (plist-get (car fetch-calls) :cursor) "cursor-2"))
+                (should (equal (plist-get (car fetch-calls) :seen-uris) '("at://p1")))
+                (should (plist-get (vui-instance-state root) :loading))
+                (should (string-match-p "Loading more\\.\\.\\." (buffer-string)))
+                (should (member "Loading more filtered posts..." messages))
+                ;; Deliver page 2 with 0 passing posts and next cursor "cursor-3"
+                (futur-deliver-value
+                 pending-fut
+                 (list :cursor "cursor-3"
+                       :pages-scanned 1
+                       :evaluated
+                       (list (cons p3
+                                   '(:passed nil :stage decision :reason "off-topic"
+                                     :summary "off-topic" :scores nil)))))
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (should (equal (plist-get (vui-instance-state root) :cursor) "cursor-3"))
+                (should (= (plist-get (vui-instance-state root) :pages-scanned) 2))
+                (should (member "Loaded 0 new matching posts (scanned 1 page); press l to scan older posts"
+                                messages))
+                ;; Extend again from "cursor-3" to get passing post p2 and exhaust cursor
+                (setq messages nil)
+                (bluesky-feed-extend)
+                (vui-flush-sync)
+                (vui-flush-sync)
+                (should (= (length fetch-calls) 3))
+                (should (equal (plist-get (car fetch-calls) :cursor) "cursor-3"))
+                (futur-deliver-value
+                 pending-fut
+                 (list :cursor nil
+                       :pages-scanned 2
+                       :evaluated
+                       (list (cons p2
+                                   '(:passed t :stage passthrough :reason nil
+                                     :summary "no questions" :scores nil)))))
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (let* ((st (vui-instance-state root))
+                       (posts (plist-get st :posts))
+                       (post-1 (seq-find (lambda (p) (equal (plist-get p :uri) "at://p1")) posts))
+                       (post-2 (seq-find (lambda (p) (equal (plist-get p :uri) "at://p2")) posts)))
+                  (should-not (plist-get st :cursor))
+                  (should (= (plist-get st :pages-scanned) 4))
+                  (should-not (bluesky--feed-post-new-p post-1))
+                  (should (bluesky--feed-post-new-p post-2))
+                  (should (string-match-p "Page 1 post" (buffer-string)))
+                  (should (string-match-p "Page 2 post" (buffer-string)))
+                  (should-not (string-match-p "Page 2 rejected" (buffer-string)))
+                  (should (member "Loaded 1 new matching post (scanned 2 pages)" messages)))
+                ;; Calling bluesky-feed-extend when :cursor is nil does not fetch
+                (setq messages nil)
+                (bluesky-feed-extend)
+                (vui-flush-sync)
+                (vui-flush-sync)
+                (should (= (length fetch-calls) 3))
+                (should (member "No more upstream posts available." messages))))
+          (when (and root (buffer-live-p (vui-instance-buffer root)))
+            (kill-buffer (vui-instance-buffer root))))))))
+
 (ert-deftest bluesky-filter-config-helpers-and-provider-resolution ()
   ;; Format config snippet
-  (let* ((spec '(:pre-filters (:exclude-replies t) :questions nil))
+  (let* ((spec '(:combinator any :questions nil))
          (snippet (bluesky-filter-format-config-snippet "My Feed" spec))
          (parsed (car (read-from-string snippet))))
     (should (equal (nth 0 parsed) 'add-to-list))
@@ -1179,11 +1196,11 @@
                (lambda (var val)
                  (setq saved-var var
                        saved-val val))))
-      (bluesky-filter-save-feed "My\nFeed\r\n" '(:pre-filters (:exclude-replies t) :questions nil))
+      (bluesky-filter-save-feed "My\nFeed\r\n" '(:combinator any :questions nil))
       (should (eq saved-var 'bluesky-filter-feeds))
       (should (= (length saved-val) 2))
-      (should (equal (plist-get (cdr (assoc "My Feed" saved-val)) :pre-filters)
-                     '(:exclude-replies t)))))
+      (should (eq (plist-get (cdr (assoc "My Feed" saved-val)) :combinator)
+                  'any))))
   (should-error (bluesky-filter-save-feed "" '(:questions nil)) :type 'user-error)
   (should-error (bluesky-filter-save-feed "\n\t\r" '(:questions nil)) :type 'user-error)
 

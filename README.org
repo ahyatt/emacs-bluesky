@@ -123,13 +123,12 @@ Compose buffers use =bluesky-post-mode=:
 - =C-c C-a= attaches an image or MP4 video.
 - =C-c C-d= clears attached media.
 
-* Rule-based feed filtering (=bluesky-filter=)
+* LLM-based feed filtering (=bluesky-filter=)
 
 =bluesky-filter= is a separate package in this repository (requiring =bluesky=
 and =llm= >= 0.33.0) for creating and reading declarative, LLM-filtered Bluesky
-feeds.  Filter specs combine fast deterministic pre-filters (replies, reposts,
-links, minimum likes/length, include/exclude regexps) with typed LLM decision
-questions (=bool=, =score=, and =choice=) evaluated via =llm-decide-async=.
+feeds.  Filter specs use typed LLM decision questions (=bool=, =score=, and
+=choice=) evaluated via =llm-decide-async=.
 
 ** Provider configuration
 
@@ -161,6 +160,9 @@ capability.
 - In a filtered feed buffer (=bluesky-filter-mode=), press =F=
   (=bluesky-filter-toggle-rejected=) to toggle showing filtered-out posts with
   =[PASS]= / =[REJECTED]= banners in memory without re-fetching.
+- Standard =bluesky-mode= feed commands—including =g= (refresh), =l= or
+  =[Load more]= (fetch more posts), =j=/=k=, =RET=, =o=, =L=, =R=, and =b=—work
+  in filtered feed buffers alongside =F= (=bluesky-filter-toggle-rejected=).
 
 In the rule review buffer (=*Bluesky Filter Review*=):
 
@@ -194,7 +196,6 @@ Example =emacs.org= / init configuration for =bluesky-filter-feeds=:
  '("Emacs Deep Dives"
    :description "Substantive Emacs and Elisp posts"
    :source (:type timeline)
-   :pre-filters (:exclude-replies t :min-likes 3)
    :questions ((:name about-emacs
                 :type bool
                 :instructions "Is this post substantially about Emacs or Emacs Lisp?"
