@@ -912,8 +912,10 @@ skip persisting the verdict cache to disk upon completion."
     (dotimes (idx count)
       (let* ((post (aref post-vec idx))
              (uri (plist-get post :uri))
+             (cid (plist-get post :cid))
              (dedup-key (when (bluesky-filter--non-empty-string-p uri)
-                          (cons uri (and (plist-get post :bluesky-filter-repost) t))))
+                          (list uri cid
+                                (and (plist-get post :bluesky-filter-repost) t))))
              (first-idx (when dedup-key (gethash dedup-key first-idx-by-key))))
         (if first-idx
             (if-let* ((first-res (aref results first-idx)))
@@ -1032,7 +1034,9 @@ Returns a `futur' resolving to a list of (POST . VERDICT) pairs in input order."
 ;;;; Upstream Source Fetch & Auto-Backfill
 
 (defun bluesky-filter--mark-feed-entry-reposts (response)
-  "Return a shallow copy of RESPONSE marking repost entries on their `:post'."
+  "Return a shallow copy of RESPONSE marking repost entries on their posts.
+Marks `:post' as well as the matching post inside
+`:bluesky-thread-context-posts' when reply thread context has been resolved."
   (let ((entries (append (plist-get response :feed) nil)))
     (plist-put
      (copy-sequence response)
@@ -1041,14 +1045,34 @@ Returns a `futur' resolving to a list of (POST . VERDICT) pairs in input order."
       (mapcar
        (lambda (entry)
          (let* ((reason (plist-get entry :reason))
-                (repost-p (equal (plist-get reason :$type)
-                                 "app.bsky.feed.defs#reasonRepost"))
-                (post (plist-get entry :post)))
+                (repost-p (and (equal (plist-get reason :$type)
+                                      "app.bsky.feed.defs#reasonRepost")
+                               t))
+                (post (plist-get entry :post))
+                (post-uri (and post (plist-get post :uri)))
+                (ctx-posts (plist-get entry :bluesky-thread-context-posts)))
            (if post
-               (plist-put (copy-sequence entry)
-                          :post
-                          (plist-put (copy-sequence post)
-                                     :bluesky-filter-repost (and repost-p t)))
+               (let ((updated
+                      (plist-put (copy-sequence entry)
+                                 :post
+                                 (plist-put (copy-sequence post)
+                                            :bluesky-filter-repost repost-p))))
+                 (when ctx-posts
+                   (setq updated
+                         (plist-put
+                          updated
+                          :bluesky-thread-context-posts
+                          (mapcar
+                           (lambda (ctx-post)
+                             (plist-put
+                              (copy-sequence ctx-post)
+                              :bluesky-filter-repost
+                              (and repost-p
+                                   post-uri
+                                   (equal (plist-get ctx-post :uri) post-uri)
+                                   t)))
+                           ctx-posts))))
+                 updated)
              entry)))
        entries)))))
 

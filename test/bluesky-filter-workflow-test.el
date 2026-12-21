@@ -324,8 +324,8 @@
                  (setq saved-args (list name spec))
                  spec))
               ((symbol-function 'bluesky-filter-open-spec)
-               (lambda (name source spec host session)
-                 (setq opened-args (list name source spec host session)))))
+               (lambda (name source spec host session &optional prov)
+                 (setq opened-args (list name source spec host session prov)))))
       (unwind-protect
           (progn
             (bluesky-filter-create "Emacs news")
@@ -364,6 +364,7 @@
                                       (current-kill 0)))
               (bluesky-filter-review-open-feed)
               (should (equal (car opened-args) "Emacs Releases"))
+              (should (eq (nth 5 opened-args) provider))
               ;; Revise
               (let (revised-input)
                 (cl-letf (((symbol-function 'read-string)
@@ -772,6 +773,21 @@
         (bluesky-filter-review-save)
         (should (= (length save-calls) 1))
         (should (equal (caar save-calls) "Existing Filter"))))))
+
+(ert-deftest bluesky-filter-workflow-choice-resolves-original-keys-on-slug-collision ()
+  "Allow/reject lists match original keys even when two keys normalize to the same slug."
+  (let* ((q (bluesky-filter-workflow--normalize-question
+             '(:name "kind"
+               :type "choice"
+               :instructions "Pick kind"
+               :choices ((:key "news!" :description "Breaking news")
+                         (:key "news?" :description "Uncertain rumor"))
+               :allow_choices ("news?")
+               :reject_choices ("news!"))
+             1 nil)))
+    (should (equal (mapcar #'car (plist-get q :choices)) '(news news-2)))
+    (should (equal (plist-get q :allow-choices) '(news-2)))
+    (should (equal (plist-get q :reject-choices) '(news)))))
 
 (provide 'bluesky-filter-workflow-test)
 

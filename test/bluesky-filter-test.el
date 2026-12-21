@@ -1342,6 +1342,51 @@
           (bluesky-filter-chat-provider nil))
       (should-error (bluesky-filter-resolve-decision-provider) :type 'user-error))))
 
+(ert-deftest bluesky-filter-batch-dedup-respects-cid-and-repost-reply-context ()
+  "Same-URI posts with different CIDs evaluate separately; reposted replies keep flag."
+  (bluesky-filter-test--with-temp-cache
+    (let* ((spec (bluesky-filter-validate-spec
+                  '(:questions
+                    ((:name keep :type bool :instructions "Keep?"
+                      :true-description "Yes" :false-description "No"
+                      :min-confidence 0.7)))))
+           (prov (make-bluesky-filter-test-provider :caps '(decision)))
+           (p-old (bluesky-filter-test--make-post "at://same" :cid "cid-old" :text "Old text"))
+           (p-new (bluesky-filter-test--make-post "at://same" :cid "cid-new" :text "New text"))
+           (decide-calls 0))
+      (cl-letf (((symbol-function 'llm-decide-async)
+                 (lambda (_p _qs state ok-cb _err-cb)
+                   (cl-incf decide-calls)
+                   (funcall ok-cb
+                            (list (cons 'keep
+                                        (make-llm-decision-bool
+                                         :confidence (if (string-match-p "New text" state) 0.9 0.1))))))))
+        (let ((res (futur-blocking-wait-to-get-result
+                    (bluesky-filter-evaluate-posts spec (list p-old p-new) prov))))
+          (should (= decide-calls 2))
+          (should-not (plist-get (cdr (nth 0 res)) :passed))
+          (should (eq (plist-get (cdr (nth 1 res)) :passed) t))))))
+  ;; Reposted reply with resolved :bluesky-thread-context-posts retains :bluesky-filter-repost
+  (let* ((root-post (bluesky-filter-test--make-post "at://root" :cid "c-root" :text "Root"))
+         (reply-post (bluesky-filter-test--make-post
+                      "at://reply" :cid "c-reply" :text "Reply" :reply-p t))
+         (resp (list :feed
+                     (vector
+                      (list :post reply-post
+                            :reason (list :$type "app.bsky.feed.defs#reasonRepost")
+                            :bluesky-thread-context-posts (list root-post reply-post)))))
+         (marked (bluesky-filter--mark-feed-entry-reposts resp))
+         (posts (let ((bluesky-timeline-reply-display 'context))
+                  (bluesky--timeline-response-posts marked)))
+         (marked-root (seq-find (lambda (p) (equal (plist-get p :uri) "at://root")) posts))
+         (marked-reply (seq-find (lambda (p) (equal (plist-get p :uri) "at://reply")) posts)))
+    (should marked-root)
+    (should marked-reply)
+    (should-not (plist-get marked-root :bluesky-filter-repost))
+    (should (eq (plist-get marked-reply :bluesky-filter-repost) t))
+    (should (string-match-p "repost=yes" (bluesky-filter-post-state marked-reply)))
+    (should (string-match-p "repost=no" (bluesky-filter-post-state marked-root)))))
+
 (provide 'bluesky-filter-test)
 
 ;;; bluesky-filter-test.el ends here

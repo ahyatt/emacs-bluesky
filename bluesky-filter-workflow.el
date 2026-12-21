@@ -607,6 +607,8 @@ choice question has neither allow-choices nor reject-choices."
       ("choice"
        (let* ((raw-choices (plist-get raw :choices))
               choice-keys
+              orig-key-map
+              (slug-counts (make-hash-table :test #'equal))
               choices)
          (unless (and (listp raw-choices) (consp raw-choices))
            (error "Choice question %S missing choices" qname))
@@ -616,12 +618,20 @@ choice question has neither allow-choices nor reject-choices."
                                    (plist-get item :key))))
                (let* ((key-sym (bluesky-filter-workflow--unique-symbol
                                 raw-key "choice" choice-keys))
+                      (norm-orig (downcase raw-key))
+                      (base-slug (bluesky-filter-workflow--symbol-name raw-key ""))
                       (desc (or (bluesky-filter-workflow--sanitize-text
                                  (plist-get item :description) 200 t)
                                 (symbol-name key-sym))))
                  (push key-sym choice-keys)
+                 (unless (assoc norm-orig orig-key-map)
+                   (push (cons norm-orig key-sym) orig-key-map))
+                 (unless (string-empty-p base-slug)
+                   (puthash base-slug (1+ (or (gethash base-slug slug-counts) 0))
+                            slug-counts))
                  (push (cons key-sym desc) choices)))))
          (setq choice-keys (nreverse choice-keys)
+               orig-key-map (nreverse orig-key-map)
                choices (nreverse choices))
          (unless choices
            (error "Choice question %S produced no valid choices" qname))
@@ -631,11 +641,13 @@ choice question has neither allow-choices nor reject-choices."
                          (mapcar
                           (lambda (s)
                             (when-let* ((clean (bluesky-filter-workflow--non-empty-string s)))
-                              (let ((slug (bluesky-filter-workflow--symbol-name clean "")))
-                                (unless (string-empty-p slug)
-                                  (seq-find
-                                   (lambda (sym) (equal (symbol-name sym) slug))
-                                   choice-keys)))))
+                              (or (cdr (assoc (downcase clean) orig-key-map))
+                                  (let ((slug (bluesky-filter-workflow--symbol-name clean "")))
+                                    (when (and (not (string-empty-p slug))
+                                               (= (or (gethash slug slug-counts) 0) 1))
+                                      (seq-find
+                                       (lambda (sym) (equal (symbol-name sym) slug))
+                                       choice-keys))))))
                           (when (listp lst) lst)))))
                 (allow (seq-uniq (funcall to-syms (plist-get raw :allow_choices))))
                 (reject (seq-filter
@@ -863,10 +875,11 @@ when SAMPLE-POSTS is nil.  CHAT-PROVIDER overrides
          (source (plist-get state :source))
          (spec (plist-get state :spec))
          (host (plist-get state :host))
-         (session (plist-get state :session)))
+         (session (plist-get state :session))
+         (provider (plist-get state :decision-provider)))
     (unless (and host session)
       (user-error "No active Bluesky session in review state"))
-    (bluesky-filter-open-spec name source spec host session)))
+    (bluesky-filter-open-spec name source spec host session provider)))
 
 (defun bluesky-filter-review-revise ()
   "Revise the current filter prompt and re-run the creation workflow."
