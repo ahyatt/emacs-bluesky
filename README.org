@@ -92,6 +92,7 @@ This opens the timeline buffer.  In =bluesky-mode=:
 - =o= opens links or media from the selected post.
 - =n= opens a new post composer.
 - =r= opens a reply composer.
+- =e= edits the selected post (your own posts, once, within 5 minutes of posting).
 - =L= toggles like.
 - =R= toggles repost.
 - =b= toggles bookmark.
@@ -118,7 +119,7 @@ Other feed-like views:
 
 Compose buffers use =bluesky-post-mode=:
 
-- =C-c C-c= submits the post or reply.
+- =C-c C-c= submits the post, reply, or edit.
 - =C-c C-k= cancels the compose buffer.
 - =C-c C-a= attaches an image or MP4 video.
 - =C-c C-d= clears attached media.

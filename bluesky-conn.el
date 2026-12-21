@@ -294,6 +294,31 @@ COLLECTION is the collection to post to, and RECORD is the record, created by
    :rkey rkey
    :record record))
 
+(defun bluesky-conn-get-record (host handle record-uri &optional cid)
+  "Get RECORD-URI using HANDLE at HOST.
+CID, when non-nil, requests a specific version of the record."
+  (pcase-let ((`(,repo ,collection ,rkey)
+               (bluesky-conn--at-uri-parts record-uri)))
+    (bluesky-conn-call-authed
+     host handle 'get "com.atproto.repo.getRecord"
+     :repo repo
+     :collection collection
+     :rkey rkey
+     :cid cid)))
+
+(defun bluesky-conn-put-record (host handle record-uri record &optional swap-record)
+  "Write RECORD to RECORD-URI using HANDLE at HOST.
+SWAP-RECORD, when non-nil, is the expected current CID for compare-and-swap."
+  (pcase-let ((`(,repo ,collection ,rkey)
+               (bluesky-conn--at-uri-parts record-uri)))
+    (bluesky-conn-call-authed
+     host handle 'post "com.atproto.repo.putRecord"
+     :repo repo
+     :collection collection
+     :rkey rkey
+     :record record
+     :swapRecord swap-record)))
+
 (defun bluesky-conn-delete-record (host handle record-uri)
   "Delete RECORD-URI using HANDLE at HOST."
   (pcase-let ((`(,repo ,collection ,rkey)
@@ -306,7 +331,8 @@ COLLECTION is the collection to post to, and RECORD is the record, created by
 
 (defun bluesky-conn--at-uri-parts (uri)
   "Return (REPO COLLECTION RKEY) parsed from at:// URI."
-  (unless (string-match "\\`at://\\([^/]+\\)/\\([^/]+\\)/\\([^/]+\\)\\'" uri)
+  (unless (and (stringp uri)
+               (string-match "\\`at://\\([^/]+\\)/\\([^/]+\\)/\\([^/]+\\)\\'" uri))
     (error "Unsupported AT URI: %s" uri))
   (list (match-string 1 uri)
         (match-string 2 uri)

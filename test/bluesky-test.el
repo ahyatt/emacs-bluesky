@@ -185,6 +185,7 @@
                      bluesky-toggle-repost
                      bluesky-toggle-bookmark
                      bluesky-reply
+                     bluesky-edit-post
                      bluesky-toggle-thread-fold
                      bluesky-open-thread
                      bluesky-activate-or-open-thread))
@@ -1515,6 +1516,55 @@
         (dolist (buf buffers)
           (when (buffer-live-p buf)
             (kill-buffer buf)))))))
+
+(ert-deftest bluesky-edit-post-keybinding-is-installed ()
+  (should (eq (lookup-key bluesky-mode-map (kbd "e"))
+              #'bluesky-edit-post))
+  (should (eq (lookup-key bluesky--navigation-override-map (kbd "e"))
+              #'bluesky-edit-post)))
+
+(ert-deftest bluesky-edit-post-opens-editor-for-selected-post ()
+  (let ((post (list :uri "at://did:plc:user/app.bsky.feed.post/rkey1"
+                    :cid "cid-1"
+                    :indexedAt (format-time-string "%FT%TZ" (current-time) t)
+                    :author (list :did "did:plc:user" :handle "user.test")
+                    :record (list :text "Hello")))
+        edit-args)
+    (cl-letf (((symbol-function 'bluesky--selected-post) (lambda () post))
+              ((symbol-function 'bluesky-post-edit)
+               (lambda (&rest args) (setq edit-args args))))
+      (with-temp-buffer
+        (bluesky-mode)
+        (setq-local bluesky-host "bsky.social")
+        (setq-local bluesky-feed-session
+                    (list :did "did:plc:user" :handle "user.test"))
+        (bluesky-edit-post)
+        (should (equal (car edit-args) post))
+        (should (equal (plist-get (cdr edit-args) :host) "bsky.social"))
+        (should (equal (plist-get (cdr edit-args) :session)
+                       (list :did "did:plc:user" :handle "user.test")))
+        (should (eq (plist-get (cdr edit-args) :source-buffer)
+                    (current-buffer)))))))
+
+(ert-deftest bluesky-edit-post-rejects-missing-or-ineligible-post ()
+  ;; No post selected.
+  (cl-letf (((symbol-function 'bluesky--selected-post) (lambda () nil)))
+    (with-temp-buffer
+      (bluesky-mode)
+      (should-error (bluesky-edit-post) :type 'user-error)))
+  ;; Another user's post.
+  (let ((other-post (list :uri "at://did:plc:other/app.bsky.feed.post/rkey1"
+                          :cid "cid-1"
+                          :indexedAt (format-time-string "%FT%TZ" (current-time) t)
+                          :author (list :did "did:plc:other" :handle "other.test")
+                          :record (list :text "Not mine"))))
+    (cl-letf (((symbol-function 'bluesky--selected-post) (lambda () other-post)))
+      (with-temp-buffer
+        (bluesky-mode)
+        (setq-local bluesky-host "bsky.social")
+        (setq-local bluesky-feed-session
+                    (list :did "did:plc:user" :handle "user.test"))
+        (should-error (bluesky-edit-post) :type 'user-error)))))
 
 (provide 'bluesky-test)
 
