@@ -124,6 +124,88 @@ Compose buffers use =bluesky-post-mode=:
 - =C-c C-a= attaches an image or MP4 video.
 - =C-c C-d= clears attached media.
 
+* LLM-based feed filtering (=bluesky-filter=)
+
+=bluesky-filter= is a separate package in this repository (requiring =bluesky=
+and =llm= >= 0.33.0) for creating and reading declarative, LLM-filtered Bluesky
+feeds.  Filter specs use typed LLM decision questions (=bool=, =score=, and
+=choice=) evaluated via =llm-decide-async=.
+
+** Provider configuration
+
+Configure =bluesky-filter-chat-provider= for interactive rule discovery and
+compilation, and =bluesky-filter-decision-provider= for post classification via
+=llm-decide-async= (for example, TypeSafe Jev or Gemini Decision 2).  If
+=bluesky-filter-decision-provider= is nil, =bluesky-filter= falls back to
+=bluesky-filter-chat-provider= when that provider advertises the =decision=
+capability.
+
+#+begin_src emacs-lisp
+(require 'bluesky-filter)
+(require 'bluesky-filter-workflow)
+
+(setq bluesky-filter-chat-provider my-llm-chat-provider
+      bluesky-filter-decision-provider my-llm-decision-provider)
+#+end_src
+
+** Commands and keybindings
+
+- =M-x bluesky-filter-create= takes a natural-language description, discovers
+  or selects an upstream source (timeline, custom feed, or search), compiles
+  a rule spec, evaluates sample posts, and opens a review buffer.
+- =M-x bluesky-filter-open= opens a saved filtered feed from
+  =bluesky-filter-feeds=.
+- =M-x bluesky-filter-apply= applies a saved filter or compiles a new rule spec
+  directly on the current =bluesky-mode= buffer's source (home timeline,
+  author feed, custom feed, or search).
+- In a filtered feed buffer (=bluesky-filter-mode=), press =F=
+  (=bluesky-filter-toggle-rejected=) to toggle showing filtered-out posts with
+  =[PASS]= / =[REJECTED]= banners in memory without re-fetching.
+- Standard =bluesky-mode= feed commands—including =g= (refresh), =l= or
+  =[Load more]= (fetch more posts), =j=/=k=, =RET=, =o=, =L=, =R=, and =b=—work
+  in filtered feed buffers alongside =F= (=bluesky-filter-toggle-rejected=).
+
+In the rule review buffer (=*Bluesky Filter Review*=):
+
+- =s= saves the feed to =bluesky-filter-feeds= via Customize.
+- =c= copies an =(add-to-list 'bluesky-filter-feeds ...)= configuration snippet
+  to the kill ring.
+- =o= opens the filtered feed buffer immediately.
+- =r= edits the prompt and retries rule compilation.
+- =q= closes the review window.
+
+** Caching, backfilling, and saved feeds
+
+Evaluated verdicts are cached in memory and persisted to
+=bluesky-filter-cache-file= (defaulting to =bluesky-filter-cache.eld= in
+=user-emacs-directory=, keyed by rule signature, post URI, and post CID; capped
+by =bluesky-filter-cache-max-entries=).  Use =M-x bluesky-filter-cache-clear=
+to clear the cache.  While loading a filtered page, =bluesky-filter= scans up to
+=bluesky-filter-max-pages= upstream pages to collect
+=bluesky-filter-target-page-size= passing posts, bounding concurrent LLM
+requests with =bluesky-filter-max-concurrency=.
+
+Privacy note: sample posts during rule creation and evaluated posts during feed
+filtering are sent to your configured =llm= providers.  If you prefer keeping
+post data on your own machine, configure local =llm= providers such as Ollama.
+
+Example =emacs.org= / init configuration for =bluesky-filter-feeds=:
+
+#+begin_src emacs-lisp
+(add-to-list
+ 'bluesky-filter-feeds
+ '("Emacs Deep Dives"
+   :description "Substantive Emacs and Elisp posts"
+   :source (:type timeline)
+   :questions ((:name about-emacs
+                :type bool
+                :instructions "Is this post substantially about Emacs or Emacs Lisp?"
+                :true-description "Substantially about Emacs"
+                :false-description "Off-topic or passing mention"
+                :min-confidence 0.7))
+   :combinator all))
+#+end_src
+
 * Programmatic posting
 
 Elisp can post without opening a compose buffer by calling =bluesky-post=.  It

@@ -7,3 +7,5 @@
 (setf eldev-project-main-file "bluesky.el")
 (setf eldev-lint-default '(package))
 (setq checkdoc-force-docstrings-flag nil)
+(eldev-add-extra-dependencies 'build '(:package llm :version "0.33.0"))
+(eldev-add-extra-dependencies 'test '(:package llm :version "0.33.0"))

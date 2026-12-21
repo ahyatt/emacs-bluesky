@@ -1472,6 +1472,51 @@
       (should (equal (plist-get (plist-get updated-quote :viewer) :like)
                      "at://did/like/orig")))))
 
+(ert-deftest bluesky-mount-feed-buffer-sets-feed-source ()
+  (let ((session (list :handle "user.test"))
+        (host "https://bsky.social")
+        (buffers nil))
+    (cl-letf (((symbol-function 'vui-mount)
+               (lambda (_component buffer-name)
+                 (let ((buf (get-buffer-create buffer-name)))
+                   (push buf buffers)
+                   (vui-instance--create :buffer buf))))
+              ((symbol-function 'pop-to-buffer) #'ignore)
+              ((symbol-function 'bluesky--authenticate)
+               (lambda (callback &rest _args)
+                 (funcall callback host session))))
+      (unwind-protect
+          (progn
+            (bluesky--mount-feed-buffer
+             " *bluesky-source-nil*" 'dummy-component host session)
+            (with-current-buffer " *bluesky-source-nil*"
+              (should-not bluesky-feed-source))
+            (bluesky)
+            (with-current-buffer bluesky-timeline-buffer-name
+              (should (equal bluesky-feed-source '(:type timeline))))
+            (bluesky--open-author-timeline "@alice.test" host session)
+            (with-current-buffer (bluesky--author-timeline-buffer-name "alice.test")
+              (should (equal bluesky-feed-source
+                             '(:type author :actor "alice.test"))))
+            (bluesky--open-search-timeline "emacs" host session ["elisp"])
+            (with-current-buffer (bluesky--search-timeline-buffer-name "emacs")
+              (should (equal bluesky-feed-source
+                             (list :type 'search
+                                   :query "emacs"
+                                   :tags ["elisp"]
+                                   :title "Search for emacs"))))
+            (bluesky--open-custom-feed-timeline
+             "at://did:plc:abc/app.bsky.feed.generator/test"
+             host session "My Feed")
+            (with-current-buffer (bluesky--feed-timeline-buffer-name "My Feed")
+              (should (equal bluesky-feed-source
+                             '(:type feed
+                               :uri "at://did:plc:abc/app.bsky.feed.generator/test"
+                               :title "My Feed")))))
+        (dolist (buf buffers)
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
 (ert-deftest bluesky-edit-post-keybinding-is-installed ()
   (should (eq (lookup-key bluesky-mode-map (kbd "e"))
               #'bluesky-edit-post))
