@@ -45,6 +45,12 @@
 (declare-function bluesky-filter-workflow-compile-rules
                   "bluesky-filter-workflow"
                   (host handle source description &optional sample-posts chat-provider))
+(declare-function bluesky-filter-workflow-open-edit-buffer
+                  "bluesky-filter-workflow"
+                  (feed-buffer))
+(declare-function bluesky-filter-workflow-revise-buffer
+                  "bluesky-filter-workflow"
+                  (feed-buffer instructions &optional chat-provider decision-provider))
 
 (defgroup bluesky-filter nil
   "LLM-driven rule-based feed filtering for Bluesky."
@@ -1221,9 +1227,20 @@ Returns a `futur' resolving to
   :keymap bluesky-filter-mode-map)
 
 (define-key bluesky-filter-mode-map (kbd "F") #'bluesky-filter-toggle-rejected)
+(define-key bluesky-filter-mode-map (kbd "E") #'bluesky-filter-edit)
+(define-key bluesky-filter-mode-map (kbd "S") #'bluesky-filter-save-current)
 
 (defvar-local bluesky-filter--request-seq 0
   "Monotonic request counter used to ignore stale async feed responses.")
+
+(defvar-local bluesky-filter--feed-name nil
+  "Display name of the current filtered feed buffer.")
+
+(defvar-local bluesky-filter--active-spec nil
+  "Validated filter spec currently active in this filtered feed buffer.")
+
+(defvar-local bluesky-filter--active-provider nil
+  "Decision provider currently active in this filtered feed buffer.")
 
 (defun bluesky-filter--future-set-state (future state-key value-fn error-key)
   "Set VUI STATE-KEY from FUTURE using VALUE-FN, or ERROR-KEY on failure.
@@ -1237,6 +1254,7 @@ Ignores stale completions after a newer request or root remount."
          (vui-batch
           (vui-set-state state-key (funcall value-fn value))
           (vui-set-state :loading nil)
+          (vui-set-state :status-message nil)
           (vui-set-state :error nil)))
        nil)
      (vui-async-callback (err)
@@ -1244,6 +1262,7 @@ Ignores stale completions after a newer request or root remount."
                   (= request-id bluesky-filter--request-seq))
          (vui-batch
           (vui-set-state :loading nil)
+          (vui-set-state :status-message nil)
           (vui-set-state error-key err)))
        nil))))
 
@@ -1338,6 +1357,160 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
        (vui-set-state :items next-items))
       (vui-flush-sync))))
 
+(defun bluesky-filter--buffer-context (&optional buffer)
+  "Return active filter context plist for BUFFER (default current buffer).
+Signals a `user-error' if BUFFER is not a live `bluesky-filter-mode' buffer."
+  (let ((buf (or buffer (current-buffer))))
+    (unless (buffer-live-p buf)
+      (user-error "Bluesky filtered feed buffer is no longer open"))
+    (with-current-buffer buf
+      (unless (and bluesky-filter-mode
+                   (bound-and-true-p bluesky-feed-root)
+                   bluesky-filter--active-spec)
+        (user-error "Not in a Bluesky filtered feed buffer"))
+      (let ((state (vui-instance-state bluesky-feed-root)))
+        (list :buffer buf
+              :root bluesky-feed-root
+              :host (and (boundp 'bluesky-host) bluesky-host)
+              :handle (and (boundp 'bluesky-session)
+                           (plist-get bluesky-session :handle))
+              :name (or bluesky-filter--feed-name "Filtered Feed")
+              :source (or (and (boundp 'bluesky-feed-source) bluesky-feed-source)
+                          (plist-get bluesky-filter--active-spec :source)
+                          '(:type timeline))
+              :spec bluesky-filter--active-spec
+              :provider bluesky-filter--active-provider
+              :evaluated (plist-get state :evaluated)
+              :cursor (plist-get state :cursor))))))
+
+(defun bluesky-filter--begin-spec-update (buffer status-message)
+  "Mark BUFFER as updating its filter with STATUS-MESSAGE.
+Returns a cancellation token `(ROOT . REQUEST-ID)' for staleness checks."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when-let* ((root (and bluesky-filter-mode
+                             (bound-and-true-p bluesky-feed-root))))
+        (let ((request-id (cl-incf bluesky-filter--request-seq))
+              (vui--root-instance root)
+              (vui--current-instance root))
+          (vui-batch
+           (vui-set-state :loading t)
+           (vui-set-state :status-message status-message)
+           (vui-set-state :error nil))
+          (vui-flush-sync)
+          (cons root request-id))))))
+
+(defun bluesky-filter--token-active-p (token)
+  "Return non-nil when TOKEN still matches the active root and request seq."
+  (or (null token)
+      (and (eq bluesky-feed-root (car token))
+           (= bluesky-filter--request-seq (cdr token)))))
+
+(defun bluesky-filter--fail-spec-update (buffer token err)
+  "Record filter update error ERR on BUFFER when TOKEN is still active."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and bluesky-filter-mode
+                 (bound-and-true-p bluesky-feed-root)
+                 (bluesky-filter--token-active-p token))
+        (let ((vui--root-instance bluesky-feed-root)
+              (vui--current-instance bluesky-feed-root))
+          (vui-batch
+           (vui-set-state :loading nil)
+           (vui-set-state :status-message nil)
+           (vui-set-state :error err))
+          (vui-flush-sync))))))
+
+(defun bluesky-filter--apply-spec-in-buffer
+    (buffer new-spec &optional provider rationale token)
+  "Apply NEW-SPEC in place to filtered feed BUFFER.
+Optional PROVIDER overrides the decision provider.  Optional RATIONALE is
+shown in the completion message.  When TOKEN is non-nil, ignore the update
+if BUFFER was remounted or superseded by a newer request.
+Returns a `futur' that settles once re-evaluation completes (or immediately
+when a fresh fetch is triggered or the update is stale)."
+  (if (not (buffer-live-p buffer))
+      (futur-done nil)
+    (with-current-buffer buffer
+      (if (not (and bluesky-filter-mode
+                    (bound-and-true-p bluesky-feed-root)
+                    (bluesky-filter--token-active-p token)))
+          (futur-done nil)
+        (let* ((source (or (plist-get new-spec :source)
+                           (and (boundp 'bluesky-feed-source) bluesky-feed-source)))
+               (spec-with-source (if (and source (not (plist-get new-spec :source)))
+                                     (append (list :source source) new-spec)
+                                   new-spec))
+               (validated (bluesky-filter-validate-spec spec-with-source))
+               (resolved-provider
+                (when (plist-get validated :questions)
+                  (bluesky-filter-resolve-decision-provider
+                   (or provider bluesky-filter--active-provider))))
+               (root bluesky-feed-root)
+               (state (vui-instance-state root))
+               (evaluated (plist-get state :evaluated))
+               (cursor (plist-get state :cursor))
+               (vui--root-instance root)
+               (vui--current-instance root))
+          (setq-local bluesky-filter--active-spec validated)
+          (setq-local bluesky-filter--active-provider resolved-provider)
+          (if evaluated
+              (let* ((raw-posts
+                      (mapcar (lambda (pair)
+                                (bluesky--post-with-new-marker (car pair) nil))
+                              evaluated))
+                     (count (length raw-posts))
+                     (status (format "Re-evaluating %d loaded %s..."
+                                     count
+                                     (if (= count 1) "post" "posts"))))
+                (vui-batch
+                 (vui-set-state :spec-override validated)
+                 (vui-set-state :provider-override resolved-provider)
+                 (vui-set-state :spec-modified t)
+                 (vui-set-state :loading t)
+                 (vui-set-state :status-message status)
+                 (vui-set-state :error nil))
+                (vui-flush-sync)
+                (bluesky-filter--future-set-state
+                 (bluesky-filter-evaluate-posts validated raw-posts resolved-provider)
+                 :evaluated
+                 (lambda (pairs)
+                   (let* ((live-state (and vui--current-instance
+                                           (vui-instance-state vui--current-instance)))
+                          (cur-show (plist-get live-state :show-rejected))
+                          (cur-cursor (or (plist-get live-state :cursor) cursor))
+                          (next-posts (bluesky-filter--derive-posts pairs cur-show))
+                          (passed (cl-count-if
+                                   (lambda (pair) (plist-get (cdr pair) :passed))
+                                   pairs))
+                          (rejected (- (length pairs) passed))
+                          (note (and (stringp rationale)
+                                     (not (string-empty-p (string-trim rationale)))
+                                     (bluesky-filter--sanitize-single-line rationale))))
+                     (vui-batch
+                      (vui-set-state :posts next-posts)
+                      (vui-set-state :items (bluesky--flatten-feed-posts next-posts))
+                      (vui-set-state :status-message nil))
+                     (message "Filter updated: %d passed, %d filtered%s%s"
+                              passed rejected
+                              (if note (format " (%s)" note) "")
+                              (if (and (= passed 0) cur-cursor)
+                                  "; press l to scan older posts"
+                                ""))
+                     pairs))
+                 :error))
+            (let ((refresh-token (list 'spec-refresh
+                                       (cl-incf bluesky-filter--request-seq))))
+              (vui-batch
+               (vui-set-state :spec-override validated)
+               (vui-set-state :provider-override resolved-provider)
+               (vui-set-state :spec-modified t)
+               (vui-set-state :status-message nil)
+               (vui-set-state :error nil)
+               (vui-set-state :refresh-requested refresh-token))
+              (vui-flush-sync)
+              (futur-done nil))))))))
+
 (vui-defcomponent bluesky-filter-timeline (host handle name source spec provider)
   "Render a Bluesky feed filtered by declarative SPEC."
   :state ((evaluated nil)
@@ -1350,12 +1523,24 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
           (selected-id nil)
           (refresh-requested nil)
           (extend-requested nil)
-          (pages-scanned 0))
+          (pages-scanned 0)
+          (name-override nil)
+          (spec-override nil)
+          (provider-override nil)
+          (spec-modified nil)
+          (status-message nil))
   :render
-  (let ((current-items (bluesky--flatten-feed-posts posts))
-        (passed-count (cl-count-if (lambda (pair) (plist-get (cdr pair) :passed))
-                                   evaluated))
-        (total-count (length evaluated)))
+  (let* ((active-name (or name-override name "Filtered Feed"))
+         (active-spec (or spec-override spec))
+         (active-provider (or provider-override provider))
+         (active-description
+          (when-let* ((raw (plist-get active-spec :description)))
+            (let ((clean (bluesky-filter--sanitize-single-line raw)))
+              (unless (string-empty-p clean) clean))))
+         (current-items (bluesky--flatten-feed-posts posts))
+         (passed-count (cl-count-if (lambda (pair) (plist-get (cdr pair) :passed))
+                                    evaluated))
+         (total-count (length evaluated)))
     (vui-use-effect (posts)
       (bluesky--remember-post-authors posts)
       nil)
@@ -1393,9 +1578,11 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
     (vui-use-effect (host handle source spec provider refresh-requested)
       (vui-batch
        (vui-set-state :loading t)
+       (vui-set-state :status-message nil)
        (vui-set-state :error nil))
       (bluesky-filter--future-set-state
-       (bluesky-filter-fetch-filtered-page host handle source spec nil provider)
+       (bluesky-filter-fetch-filtered-page
+        host handle source active-spec nil active-provider)
        :evaluated
        (lambda (result)
          (let* ((live-state (and vui--current-instance
@@ -1436,6 +1623,7 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
           (message "Loading more filtered posts...")
           (vui-batch
            (vui-set-state :loading t)
+           (vui-set-state :status-message nil)
            (vui-set-state :error nil))
           (let ((existing-uris
                  (delq nil
@@ -1443,7 +1631,7 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
                                evaluated))))
             (bluesky-filter--future-set-state
              (bluesky-filter-fetch-filtered-page
-              host handle source spec cursor provider existing-uris)
+              host handle source active-spec cursor active-provider existing-uris)
              :evaluated
              (lambda (result)
                (let* ((live-state (and vui--current-instance
@@ -1495,17 +1683,29 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
                       pages-scanned pages-label))))
       (vui-vstack
        (vui-hstack
-        (vui-text (or name "Filtered Feed") :face 'bluesky-heading)
+        (vui-text (if spec-modified
+                      (format "%s (modified)" active-name)
+                    active-name)
+                  :face 'bluesky-heading)
         (vui-button "Refresh"
           :on-click (lambda ()
-                      (vui-set-state :refresh-requested (current-time)))))
+                      (vui-set-state :refresh-requested (current-time))))
+        (vui-button "Edit filter"
+          :on-click #'bluesky-filter-edit)
+        (when spec-modified
+          (vui-button "Save filter"
+            :on-click #'bluesky-filter-save-current)))
+       (when active-description
+         (vui-text active-description :face 'bluesky-muted))
        (vui-hstack
         (vui-text count-text :face 'bluesky-muted)
         (vui-button (if show-rejected "Hide rejected" "Show rejected")
           :on-click #'bluesky-filter-toggle-rejected))
+       (when status-message
+         (vui-text status-message :face 'bluesky-muted))
        (when error
          (vui-text (bluesky--error-message error) :face 'bluesky-error))
-       (when (and loading (null items))
+       (when (and loading (null items) (null status-message))
          (vui-text "Loading..." :face 'bluesky-muted))
        (if items
            (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
@@ -1519,7 +1719,7 @@ When OLD-EVALUATED is nil (initial load), no posts are marked new."
          (unless loading
            (vui-text "No matching posts loaded." :face 'bluesky-muted)))
        (cond
-        ((and loading items)
+        ((and loading items (null status-message))
          (vui-text "Loading more..." :face 'bluesky-muted))
         ((and (not loading) cursor)
          (vui-button "Load more"
@@ -1586,7 +1786,10 @@ Optional PROVIDER overrides the decision provider."
                 t
                 resolved-source)))
     (with-current-buffer (vui-instance-buffer root)
-      (bluesky-filter-mode 1))
+      (bluesky-filter-mode 1)
+      (setq-local bluesky-filter--feed-name (or name "Filtered Feed")
+                  bluesky-filter--active-spec validated
+                  bluesky-filter--active-provider resolved-provider))
     root))
 
 ;;;###autoload
@@ -1669,6 +1872,55 @@ USERNAME, PASSWORD, and HOST mirror `bluesky'."
   (unless (and bluesky-filter-mode (bound-and-true-p bluesky-feed-root))
     (user-error "Not in a Bluesky filtered feed buffer"))
   (bluesky-filter--toggle-rejected-in-root bluesky-feed-root))
+
+;;;###autoload
+(defun bluesky-filter-edit (&optional instructions)
+  "Edit or revise the active filter in the current filtered feed buffer.
+When called interactively, opens an edit buffer showing the current
+description and rules so you can describe the desired changes.
+When INSTRUCTIONS is a non-empty string, compiles and applies the
+revised rules directly in place."
+  (interactive nil bluesky-filter-mode)
+  (bluesky-filter--buffer-context (current-buffer))
+  (unless (require 'bluesky-filter-workflow nil t)
+    (user-error "Interactive filter editing requires `bluesky-filter-workflow'"))
+  (if (and (stringp instructions)
+           (not (string-empty-p (string-trim instructions))))
+      (bluesky-filter-workflow-revise-buffer (current-buffer) instructions)
+    (bluesky-filter-workflow-open-edit-buffer (current-buffer))))
+
+;;;###autoload
+(defun bluesky-filter-save-current (&optional name)
+  "Save the active filter in the current feed buffer to `bluesky-filter-feeds'.
+When NAME is nil, prompts for the feed name defaulting to the current feed."
+  (interactive nil bluesky-filter-mode)
+  (let* ((ctx (bluesky-filter--buffer-context (current-buffer)))
+         (default-name (plist-get ctx :name))
+         (raw-name (or name (read-string "Save filter as: " default-name)))
+         (clean-name (bluesky-filter--clean-feed-name raw-name))
+         (active-spec (plist-get ctx :spec))
+         (source (plist-get ctx :source))
+         (spec-to-save (if (and source (not (plist-get active-spec :source)))
+                           (append (list :source source) active-spec)
+                         active-spec)))
+    (when (or (not (assoc clean-name bluesky-filter-feeds))
+              (yes-or-no-p (format "Overwrite existing saved filter %S? " clean-name)))
+      (let ((saved (bluesky-filter-save-feed clean-name spec-to-save))
+            (root (plist-get ctx :root))
+            (label (or (bluesky--clean-buffer-name-snippet clean-name) "Feed")))
+        (setq-local bluesky-filter--feed-name clean-name
+                    bluesky-filter--active-spec saved)
+        (let ((vui--root-instance root)
+              (vui--current-instance root))
+          (vui-batch
+           (vui-set-state :name-override clean-name)
+           (vui-set-state :spec-override saved)
+           (vui-set-state :spec-modified nil))
+          (vui-flush-sync))
+        (let ((target-buffer-name (format "*Bluesky Filter: %s*" label)))
+          (unless (equal (buffer-name) target-buffer-name)
+            (rename-buffer target-buffer-name t)))
+        (message "Saved Bluesky filter %S to `bluesky-filter-feeds'" clean-name)))))
 
 (provide 'bluesky-filter)
 

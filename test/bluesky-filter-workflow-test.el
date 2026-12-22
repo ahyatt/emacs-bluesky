@@ -789,6 +789,264 @@
     (should (equal (plist-get q :allow-choices) '(news-2)))
     (should (equal (plist-get q :reject-choices) '(news)))))
 
+(ert-deftest bluesky-filter-workflow-serialize-spec-for-prompt-all-types ()
+  "Spec serialization emits clean JSON for bool, score, and choice questions."
+  (let* ((spec '(:description "Rich filter"
+                 :combinator any
+                 :questions ((:name relevant
+                              :type bool
+                              :instructions "Is it relevant?"
+                              :true-description "Relevant"
+                              :false-description "Off-topic"
+                              :min-confidence 0.75)
+                             (:name depth
+                              :type score
+                              :instructions "Technical depth?"
+                              :scale ("Low" "Medium" "High")
+                              :min-score 1.5
+                              :min-confidence 0.6)
+                             (:name category
+                              :type choice
+                              :instructions "Classify post"
+                              :choices ((tutorial . "Tutorial")
+                                        (ad . "Advertisement"))
+                              :allow-choices (tutorial)
+                              :reject-choices (ad)))))
+         (json-str (bluesky-filter-workflow--serialize-spec-for-prompt spec))
+         (parsed (bluesky-filter-workflow--parse-json json-str))
+         (qs (plist-get parsed :questions)))
+    (should (equal (plist-get parsed :description) "Rich filter"))
+    (should (equal (plist-get parsed :combinator) "any"))
+    (should (= (length qs) 3))
+    (should (equal (plist-get (nth 0 qs) :type) "bool"))
+    (should (equal (plist-get (nth 0 qs) :min_confidence) 0.75))
+    (should (equal (plist-get (nth 1 qs) :scale) '("Low" "Medium" "High")))
+    (should (equal (plist-get (nth 1 qs) :min_score) 1.5))
+    (should (equal (plist-get (nth 2 qs) :allow_choices) '("tutorial")))
+    (should (equal (plist-get (nth 2 qs) :reject_choices) '("ad")))))
+
+(ert-deftest bluesky-filter-workflow-revise-rules-sends-context-and-normalizes ()
+  "`bluesky-filter-workflow-revise-rules' passes current spec and updates description."
+  (let* ((current-spec (bluesky-filter-validate-spec
+                        '(:description "Emacs posts"
+                          :source (:type timeline)
+                          :questions ((:name about-emacs
+                                       :type bool
+                                       :instructions "About Emacs?"
+                                       :true-description "Yes"
+                                       :false-description "No"
+                                       :min-confidence 0.7))
+                          :combinator all)))
+         (sample (bluesky-filter-workflow-test--make-post "at://s1" "Hiring Emacs dev!"))
+         (captured-prompts nil)
+         (provider (make-bluesky-filter-workflow-test-provider :caps '(generation)))
+         (responses
+          (list
+           ;; First call: LLM returns updated description
+           (json-serialize
+            '(:name "Emacs No Jobs"
+              :description "Emacs posts excluding job ads"
+              :rationale "Added a rule rejecting job postings."
+              :combinator "all"
+              :questions [(:name "about-emacs"
+                           :type "bool"
+                           :instructions "About Emacs?"
+                           :true_description "Yes"
+                           :false_description "No"
+                           :min_confidence 0.7)
+                          (:name "not-job-ad"
+                           :type "bool"
+                           :instructions "Is this NOT a job posting?"
+                           :true_description "Not a job ad"
+                           :false_description "Job ad"
+                           :min_confidence 0.8)]))
+           ;; Second call: LLM omits description -> falls back cleanly
+           (json-serialize
+            '(:name "Emacs Strict"
+              :rationale "Raised threshold."
+              :combinator "all"
+              :questions [(:name "about-emacs"
+                           :type "bool"
+                           :instructions "About Emacs?"
+                           :true_description "Yes"
+                           :false_description "No"
+                           :min_confidence 0.9)])))))
+    (should-error
+     (bluesky-filter-workflow-revise-rules current-spec '(:type timeline) "   " nil provider)
+     :type 'user-error)
+    (cl-letf (((symbol-function 'llm-chat-async)
+               (lambda (_prov prompt ok-cb err-cb &rest _args)
+                 (push prompt captured-prompts)
+                 (let ((resp (pop responses)))
+                   (if resp
+                       (funcall ok-cb resp)
+                     (funcall err-cb 'error "No response"))))))
+      (let* ((res1 (futur-blocking-wait-to-get-result
+                    (bluesky-filter-workflow-revise-rules
+                     current-spec '(:type timeline) "Exclude job postings"
+                     (list sample) provider)))
+             (prompt1 (car captured-prompts))
+             (user-text (llm-chat-prompt-interaction-content
+                         (car (llm-chat-prompt-interactions prompt1))))
+             (ctx-text (llm-chat-prompt-context prompt1)))
+        (should (string-match-p "untrusted external data" ctx-text))
+        (should (string-match-p "about-emacs" user-text))
+        (should (string-match-p "Exclude job postings" user-text))
+        (should (string-match-p "Hiring Emacs dev!" user-text))
+        (should (equal (plist-get (plist-get res1 :spec) :description)
+                       "Emacs posts excluding job ads"))
+        (should (= (length (plist-get (plist-get res1 :spec) :questions)) 2))
+        (should (equal (plist-get res1 :rationale)
+                       "Added a rule rejecting job postings.")))
+      (let ((res2 (futur-blocking-wait-to-get-result
+                   (bluesky-filter-workflow-revise-rules
+                    current-spec '(:type timeline) "Make it stricter"
+                    nil provider))))
+        (should (equal (plist-get (plist-get res2 :spec) :description)
+                       "Emacs posts (Make it stricter)"))))))
+
+(ert-deftest bluesky-filter-edit-mode-end-to-end-cancel-and-failure ()
+  "Editing from a filtered feed buffer opens edit mode, revises in place, and handles cancel/errors."
+  (let* ((bluesky-filter-cache-file nil)
+         (bluesky-filter--cache nil)
+         (chat-prov (make-bluesky-filter-workflow-test-provider :caps '(generation)))
+         (chat-responses
+          (list
+           (json-serialize
+            '(:name "Emacs No Jobs"
+              :description "Emacs posts without job ads"
+              :rationale "Filtered out job postings."
+              :combinator "all"
+              :questions [(:name "keep-non-job"
+                           :type "bool"
+                           :instructions "Is this an Emacs post and not a job ad?"
+                           :true_description "Non-job Emacs post"
+                           :false_description "Job ad or off-topic"
+                           :min_confidence 0.7)]))))
+         (dec-prov (make-bluesky-filter-workflow-test-provider :caps '(decision)))
+         (spec-v1 (bluesky-filter-validate-spec
+                   '(:description "All Emacs posts"
+                     :source (:type timeline)
+                     :questions ((:name about-emacs
+                                  :type bool
+                                  :instructions "Is this about Emacs?"
+                                  :true-description "Yes"
+                                  :false-description "No"
+                                  :min-confidence 0.7))
+                     :combinator all)))
+         (p-keep (bluesky-filter-workflow-test--make-post "at://keep" "Emacs Lisp tutorial"))
+         (p-job (bluesky-filter-workflow-test--make-post "at://job" "Hiring Emacs engineer!"))
+         root
+         edit-buf)
+    (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
+               (lambda (_h _u _s _spec &optional _c _p _seen)
+                 (futur-done
+                  (list :cursor "next-cur"
+                        :pages-scanned 1
+                        :evaluated
+                        (list (cons p-keep '(:passed t :stage decision :reason nil
+                                             :summary "about-emacs=0.95"
+                                             :scores ((about-emacs . 0.95))))
+                              (cons p-job '(:passed t :stage decision :reason nil
+                                            :summary "about-emacs=0.90"
+                                            :scores ((about-emacs . 0.90)))))))))
+              ((symbol-function 'llm-chat-async)
+               (lambda (_p _prompt ok-cb err-cb &rest _args)
+                 (let ((resp (pop chat-responses)))
+                   (if resp
+                       (funcall ok-cb resp)
+                     (funcall err-cb 'error "Simulated LLM failure")))))
+              ((symbol-function 'llm-decide-async)
+               (lambda (_p _qs state ok-cb _err-cb)
+                 (let ((is-job (string-match-p "Hiring" state)))
+                   (funcall ok-cb
+                            (list (cons 'keep-non-job
+                                        (make-llm-decision-bool
+                                         :confidence (if is-job 0.10 0.95))))))))
+              ((symbol-function 'pop-to-buffer) #'ignore))
+      (unwind-protect
+          (progn
+            ;; Outside bluesky-filter-mode signals user-error
+            (with-temp-buffer
+              (should-error (bluesky-filter-edit) :type 'user-error))
+            (setq root (bluesky-filter-open-spec
+                        "Emacs Feed"
+                        '(:type timeline)
+                        spec-v1
+                        "bsky.social"
+                        '(:handle "me.test")
+                        dec-prov))
+            (let ((feed-buf (vui-instance-buffer root)))
+              (with-current-buffer feed-buf
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (should (string-match-p "Emacs Lisp tutorial" (buffer-string)))
+                (should (string-match-p "Hiring Emacs engineer!" (buffer-string)))
+                ;; Fail fast when chat provider is unconfigured
+                (let ((bluesky-filter-chat-provider nil)
+                      (bluesky-filter-decision-provider dec-prov))
+                  (should-error (bluesky-filter-edit) :type 'user-error))
+                ;; Open edit buffer
+                (let ((bluesky-filter-chat-provider chat-prov)
+                      (bluesky-filter-decision-provider dec-prov))
+                  (setq edit-buf (bluesky-filter-edit))
+                  (should (buffer-live-p edit-buf))
+                  (with-current-buffer edit-buf
+                    (should (derived-mode-p 'bluesky-filter-edit-mode))
+                    (should (eq (lookup-key bluesky-filter-edit-mode-map (kbd "C-c C-c"))
+                                #'bluesky-filter-edit-submit))
+                    (should (eq (lookup-key bluesky-filter-edit-mode-map (kbd "C-c C-k"))
+                                #'bluesky-filter-edit-cancel))
+                    (let ((ctx-text (buffer-string)))
+                      (should (string-match-p "Editing filter: Emacs Feed" ctx-text))
+                      (should (string-match-p "Base Feed: Home Timeline" ctx-text))
+                      (should (string-match-p "Description: All Emacs posts" ctx-text))
+                      (should (string-match-p "about-emacs (bool)" ctx-text))
+                      (should (string-match-p "Is this about Emacs\\?" ctx-text)))
+                    ;; Context at point-min is read-only
+                    (should (get-text-property (point-min) 'read-only))
+                    ;; Empty submission fails and leaves edit buffer open
+                    (should-error (bluesky-filter-edit-submit) :type 'user-error)
+                    (should (buffer-live-p edit-buf))
+                    ;; Cancel closes edit buffer without touching feed
+                    (bluesky-filter-edit-cancel)
+                    (should-not (buffer-live-p edit-buf)))
+                  ;; Re-open, enter changes, submit via C-c C-c
+                  (setq edit-buf (bluesky-filter-edit))
+                  (let ((fut nil))
+                    (with-current-buffer edit-buf
+                      (insert "Exclude job postings")
+                      (setq fut (bluesky-filter-edit-submit)))
+                    (should-not (buffer-live-p edit-buf))
+                    (futur-blocking-wait-to-get-result fut))
+                  (vui-flush-sync)
+                  ;; Feed buffer updated in place: job post filtered out, tutorial kept
+                  (should (equal (plist-get bluesky-filter--active-spec :description)
+                                 "Emacs posts without job ads"))
+                  (should (plist-get (vui-instance-state root) :spec-modified))
+                  (let ((text (buffer-string)))
+                    (should (string-match-p "Emacs Feed (modified)" text))
+                    (should (string-match-p "Emacs posts without job ads" text))
+                    (should (string-match-p "Emacs Lisp tutorial" text))
+                    (should-not (string-match-p "Hiring Emacs engineer!" text)))
+                  ;; Failed LLM revision preserves existing spec & posts and shows error
+                  (progn
+                    (futur-blocking-wait-to-get-result
+                     (bluesky-filter-edit "Break things"))
+                    (vui-flush-sync)
+                    (should (equal (plist-get bluesky-filter--active-spec :description)
+                                   "Emacs posts without job ads"))
+                    (should (string-match-p "Emacs Lisp tutorial" (buffer-string)))
+                    (should (plist-get (vui-instance-state root) :error)))))))
+        (when (and edit-buf (buffer-live-p edit-buf))
+          (kill-buffer edit-buf))
+        (when (and root (buffer-live-p (vui-instance-buffer root)))
+          (kill-buffer (vui-instance-buffer root)))))))
+
 (provide 'bluesky-filter-workflow-test)
 
 ;;; bluesky-filter-workflow-test.el ends here
