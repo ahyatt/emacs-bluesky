@@ -106,6 +106,19 @@ When nil, disk persistence is disabled."
   :type 'integer
   :group 'bluesky-filter)
 
+(defcustom bluesky-filter-low-hit-rate-threshold 0.05
+  "Pass rate below which a filtered feed warns that the filter may be too strict.
+Expressed as a fraction between 0.0 and 1.0 (default 0.05, i.e. 5%).
+Set to nil or 0 to disable low-hit-rate warnings when at least one post matches."
+  :type '(choice (const :tag "Disable (only warn on 0 matches)" nil)
+                 number)
+  :group 'bluesky-filter)
+
+(defcustom bluesky-filter-low-hit-rate-min-posts 20
+  "Minimum evaluated posts before warning about a low (non-zero) match rate."
+  :type 'integer
+  :group 'bluesky-filter)
+
 (defface bluesky-filter-pass-face
   '((t :inherit success))
   "Face for pass banners shown on matching posts when rejected posts are visible.")
@@ -113,6 +126,10 @@ When nil, disk persistence is disabled."
 (defface bluesky-filter-reject-face
   '((t :inherit shadow))
   "Face for rejection banners shown on filtered-out posts.")
+
+(defface bluesky-filter-warning-face
+  '((t :inherit warning))
+  "Face for zero-match and low-hit-rate filter warnings.")
 
 (defun bluesky-filter-resolve-decision-provider (&optional provider)
   "Return a usable `llm' decision provider, preferring PROVIDER.
@@ -1365,23 +1382,115 @@ Signals a `user-error' if BUFFER is not a live `bluesky-filter-mode' buffer."
       (user-error "Bluesky filtered feed buffer is no longer open"))
     (with-current-buffer buf
       (unless (and bluesky-filter-mode
-                   (bound-and-true-p bluesky-feed-root)
-                   bluesky-filter--active-spec)
+                   (bound-and-true-p bluesky-feed-root))
         (user-error "Not in a Bluesky filtered feed buffer"))
-      (let ((state (vui-instance-state bluesky-feed-root)))
+      (let* ((state (vui-instance-state bluesky-feed-root))
+             (props (and (fboundp 'vui-instance-props)
+                         (vui-instance-props bluesky-feed-root)))
+             (spec (or bluesky-filter--active-spec
+                       (plist-get state :spec-override)
+                       (plist-get props :spec))))
+        (unless spec
+          (user-error "Not in a Bluesky filtered feed buffer"))
         (list :buffer buf
               :root bluesky-feed-root
-              :host (and (boundp 'bluesky-host) bluesky-host)
-              :handle (and (boundp 'bluesky-session)
-                           (plist-get bluesky-session :handle))
-              :name (or bluesky-filter--feed-name "Filtered Feed")
+              :host (or (and (boundp 'bluesky-host) bluesky-host)
+                        (plist-get props :host))
+              :handle (or (and (boundp 'bluesky-session)
+                               (plist-get bluesky-session :handle))
+                          (plist-get props :handle))
+              :name (or bluesky-filter--feed-name
+                        (plist-get state :name-override)
+                        (plist-get props :name)
+                        "Filtered Feed")
               :source (or (and (boundp 'bluesky-feed-source) bluesky-feed-source)
-                          (plist-get bluesky-filter--active-spec :source)
+                          (plist-get props :source)
+                          (plist-get spec :source)
                           '(:type timeline))
-              :spec bluesky-filter--active-spec
-              :provider bluesky-filter--active-provider
+              :spec spec
+              :provider (or bluesky-filter--active-provider
+                            (plist-get state :provider-override)
+                            (plist-get props :provider))
               :evaluated (plist-get state :evaluated)
               :cursor (plist-get state :cursor))))))
+
+(defun bluesky-filter--top-rejection-rule (evaluated)
+  "Return the most frequent failing rule name across rejected pairs in EVALUATED."
+  (let ((counts (make-hash-table :test #'equal))
+        best-rule
+        (best-count 0))
+    (dolist (pair evaluated)
+      (let ((verdict (cdr pair)))
+        (unless (plist-get verdict :passed)
+          (when-let* ((reason (plist-get verdict :reason)))
+            (dolist (part (split-string reason "; " t))
+              (when (string-match "\\`\\([^=:[:space:]]+\\)" part)
+                (let* ((rule (match-string 1 part))
+                       (next (1+ (or (gethash rule counts) 0))))
+                  (puthash rule next counts)
+                  (when (> next best-count)
+                    (setq best-rule rule
+                          best-count next)))))))))
+    best-rule))
+
+(defun bluesky-filter--hit-rate-warning (evaluated cursor pages-scanned)
+  "Return a warning string when EVALUATED shows a zero or very low match rate.
+CURSOR is the remaining upstream cursor (nil when exhausted) and
+PAGES-SCANNED is the number of upstream pages scanned so far.
+Returns nil when no posts have been evaluated or the match rate looks healthy."
+  (let* ((total (length evaluated))
+         (passed (cl-count-if (lambda (pair) (plist-get (cdr pair) :passed))
+                              evaluated))
+         (rate (if (> total 0) (/ (float passed) total) 1.0))
+         (threshold (and (numberp bluesky-filter-low-hit-rate-threshold)
+                         (> bluesky-filter-low-hit-rate-threshold 0)
+                         bluesky-filter-low-hit-rate-threshold))
+         (min-posts (max 1 (or bluesky-filter-low-hit-rate-min-posts 20)))
+         (top-rule (and (> total 0)
+                        (bluesky-filter--top-rejection-rule evaluated)))
+         (rule-note (if top-rule
+                        (format " (most rejections: %s)" top-rule)
+                      "")))
+    (cond
+     ((= total 0) nil)
+     ((= passed 0)
+      (if cursor
+          (format (concat "Warning: 0 of %d %s matched (0%% across %d %s)%s.  "
+                          "This filter may be too strict — press E to adjust it, "
+                          "F to inspect rejections, or l to scan older posts.")
+                  total (if (= total 1) "post" "posts")
+                  pages-scanned (if (= pages-scanned 1) "page" "pages")
+                  rule-note)
+        (format (concat "Warning: 0 of %d %s matched (0%%) and the upstream feed "
+                        "has no more posts%s.  Press E to broaden the filter "
+                        "or F to inspect rejected posts.")
+                total (if (= total 1) "post" "posts")
+                rule-note)))
+     ((and threshold
+           (>= total min-posts)
+           (< rate threshold))
+      (format (concat "Warning: low match rate — %d of %d posts matched (%.1f%%)%s.  "
+                      "Consider pressing E to broaden the filter or F to inspect "
+                      "rejected posts.")
+              passed total (* 100.0 rate) rule-note))
+     (t nil))))
+
+(defun bluesky-filter--report-update-result
+    (evaluated cursor pages-scanned &optional rationale)
+  "Display an echo-area summary or warning after updating a filtered feed."
+  (if-let* ((warning (bluesky-filter--hit-rate-warning
+                      evaluated cursor pages-scanned)))
+      (message "%s" warning)
+    (let* ((total (length evaluated))
+           (passed (cl-count-if (lambda (pair) (plist-get (cdr pair) :passed))
+                                evaluated))
+           (rejected (- total passed))
+           (note (and (stringp rationale)
+                      (not (string-empty-p (string-trim rationale)))
+                      (bluesky-filter--sanitize-single-line rationale))))
+      (message "Filter updated: %d passed, %d filtered%s"
+               passed rejected
+               (if note (format " (%s)" note) "")))))
 
 (defun bluesky-filter--begin-spec-update (buffer status-message)
   "Mark BUFFER as updating its filter with STATUS-MESSAGE.
@@ -1427,8 +1536,10 @@ Returns a cancellation token `(ROOT . REQUEST-ID)' for staleness checks."
 Optional PROVIDER overrides the decision provider.  Optional RATIONALE is
 shown in the completion message.  When TOKEN is non-nil, ignore the update
 if BUFFER was remounted or superseded by a newer request.
-Returns a `futur' that settles once re-evaluation completes (or immediately
-when a fresh fetch is triggered or the update is stale)."
+Re-evaluates already-loaded posts first, and automatically scans additional
+upstream pages when fewer than `bluesky-filter-target-page-size' posts match
+and an upstream cursor is available.
+Returns a `futur' that settles once re-evaluation and any backfill complete."
   (if (not (buffer-live-p buffer))
       (futur-done nil)
     (with-current-buffer buffer
@@ -1437,7 +1548,8 @@ when a fresh fetch is triggered or the update is stale)."
                     (bluesky-filter--token-active-p token)))
           (futur-done nil)
         (let* ((source (or (plist-get new-spec :source)
-                           (and (boundp 'bluesky-feed-source) bluesky-feed-source)))
+                           (and (boundp 'bluesky-feed-source) bluesky-feed-source)
+                           '(:type timeline)))
                (spec-with-source (if (and source (not (plist-get new-spec :source)))
                                      (append (list :source source) new-spec)
                                    new-spec))
@@ -1447,9 +1559,15 @@ when a fresh fetch is triggered or the update is stale)."
                   (bluesky-filter-resolve-decision-provider
                    (or provider bluesky-filter--active-provider))))
                (root bluesky-feed-root)
+               (props (and (fboundp 'vui-instance-props)
+                           (vui-instance-props root)))
+               (host (or (and (boundp 'bluesky-host) bluesky-host)
+                         (plist-get props :host)))
+               (handle (or (and (boundp 'bluesky-session)
+                                (plist-get bluesky-session :handle))
+                           (plist-get props :handle)))
                (state (vui-instance-state root))
                (evaluated (plist-get state :evaluated))
-               (cursor (plist-get state :cursor))
                (vui--root-instance root)
                (vui--current-instance root))
           (setq-local bluesky-filter--active-spec validated)
@@ -1462,7 +1580,10 @@ when a fresh fetch is triggered or the update is stale)."
                      (count (length raw-posts))
                      (status (format "Re-evaluating %d loaded %s..."
                                      count
-                                     (if (= count 1) "post" "posts"))))
+                                     (if (= count 1) "post" "posts")))
+                     (request-id (cl-incf bluesky-filter--request-seq))
+                     (active-token (cons root request-id))
+                     (target (max 1 (or bluesky-filter-target-page-size 15))))
                 (vui-batch
                  (vui-set-state :spec-override validated)
                  (vui-set-state :provider-override resolved-provider)
@@ -1471,34 +1592,103 @@ when a fresh fetch is triggered or the update is stale)."
                  (vui-set-state :status-message status)
                  (vui-set-state :error nil))
                 (vui-flush-sync)
-                (bluesky-filter--future-set-state
+                (futur-bind
                  (bluesky-filter-evaluate-posts validated raw-posts resolved-provider)
-                 :evaluated
                  (lambda (pairs)
-                   (let* ((live-state (and vui--current-instance
-                                           (vui-instance-state vui--current-instance)))
-                          (cur-show (plist-get live-state :show-rejected))
-                          (cur-cursor (or (plist-get live-state :cursor) cursor))
-                          (next-posts (bluesky-filter--derive-posts pairs cur-show))
-                          (passed (cl-count-if
-                                   (lambda (pair) (plist-get (cdr pair) :passed))
-                                   pairs))
-                          (rejected (- (length pairs) passed))
-                          (note (and (stringp rationale)
-                                     (not (string-empty-p (string-trim rationale)))
-                                     (bluesky-filter--sanitize-single-line rationale))))
-                     (vui-batch
-                      (vui-set-state :posts next-posts)
-                      (vui-set-state :items (bluesky--flatten-feed-posts next-posts))
-                      (vui-set-state :status-message nil))
-                     (message "Filter updated: %d passed, %d filtered%s%s"
-                              passed rejected
-                              (if note (format " (%s)" note) "")
-                              (if (and (= passed 0) cur-cursor)
-                                  "; press l to scan older posts"
-                                ""))
-                     pairs))
-                 :error))
+                   (if (not (and (buffer-live-p buffer)
+                                 (with-current-buffer buffer
+                                   (bluesky-filter--token-active-p active-token))))
+                       (futur-done nil)
+                     (with-current-buffer buffer
+                       (let* ((vui--root-instance root)
+                              (vui--current-instance root)
+                              (live-state (vui-instance-state root))
+                              (cur-show (plist-get live-state :show-rejected))
+                              (cur-cursor (plist-get live-state :cursor))
+                              (cur-pages (or (plist-get live-state :pages-scanned) 0))
+                              (next-posts (bluesky-filter--derive-posts pairs cur-show))
+                              (next-items (bluesky--flatten-feed-posts next-posts))
+                              (passed (cl-count-if
+                                       (lambda (p) (plist-get (cdr p) :passed))
+                                       pairs))
+                              (need-more-p (and (< passed target)
+                                                cur-cursor
+                                                host
+                                                handle)))
+                         (if (not need-more-p)
+                             (progn
+                               (vui-batch
+                                (vui-set-state :evaluated pairs)
+                                (vui-set-state :posts next-posts)
+                                (vui-set-state :items next-items)
+                                (vui-set-state :loading nil)
+                                (vui-set-state :status-message nil)
+                                (vui-set-state :error nil))
+                               (vui-flush-sync)
+                               (bluesky-filter--report-update-result
+                                pairs cur-cursor cur-pages rationale)
+                               (futur-done nil))
+                           (vui-batch
+                            (vui-set-state :evaluated pairs)
+                            (vui-set-state :posts next-posts)
+                            (vui-set-state :items next-items)
+                            (vui-set-state :loading t)
+                            (vui-set-state
+                             :status-message
+                             (format "Scanning more posts for matches (%d/%d found)..."
+                                     passed target))
+                            (vui-set-state :error nil))
+                           (vui-flush-sync)
+                           (let ((existing-uris
+                                  (delq nil
+                                        (mapcar (lambda (p) (bluesky--post-uri (car p)))
+                                                pairs))))
+                             (futur-bind
+                              (let ((bluesky-filter-target-page-size
+                                     (- target passed)))
+                                (bluesky-filter-fetch-filtered-page
+                                 host handle source validated cur-cursor
+                                 resolved-provider existing-uris))
+                              (lambda (result)
+                                (when (and (buffer-live-p buffer)
+                                           (with-current-buffer buffer
+                                             (bluesky-filter--token-active-p active-token)))
+                                  (with-current-buffer buffer
+                                    (let* ((vui--root-instance root)
+                                           (vui--current-instance root)
+                                           (st (vui-instance-state root))
+                                           (show-now (plist-get st :show-rejected))
+                                           (pages-now (or (plist-get st :pages-scanned)
+                                                          cur-pages 0))
+                                           (next-cursor (plist-get result :cursor))
+                                           (scanned (or (plist-get result :pages-scanned) 0))
+                                           (combined (bluesky-filter--append-unique-evaluated
+                                                      pairs (plist-get result :evaluated)))
+                                           (final-posts (bluesky-filter--derive-posts
+                                                         combined show-now))
+                                           (final-items (bluesky--flatten-feed-posts
+                                                         final-posts))
+                                           (total-pages (+ pages-now scanned)))
+                                      (vui-batch
+                                       (vui-set-state :evaluated combined)
+                                       (vui-set-state :cursor next-cursor)
+                                       (vui-set-state :pages-scanned total-pages)
+                                       (vui-set-state :posts final-posts)
+                                       (vui-set-state :items final-items)
+                                       (vui-set-state :loading nil)
+                                       (vui-set-state :status-message nil)
+                                       (vui-set-state :error nil))
+                                      (vui-flush-sync)
+                                      (bluesky-filter--report-update-result
+                                       combined next-cursor total-pages rationale))))
+                                nil)
+                              (lambda (err)
+                                (bluesky-filter--fail-spec-update
+                                 buffer active-token err)
+                                nil))))))))
+                 (lambda (err)
+                   (bluesky-filter--fail-spec-update buffer active-token err)
+                   nil)))
             (let ((refresh-token (list 'spec-refresh
                                        (cl-incf bluesky-filter--request-seq))))
               (vui-batch
@@ -1705,6 +1895,11 @@ when a fresh fetch is triggered or the update is stale)."
          (vui-text status-message :face 'bluesky-muted))
        (when error
          (vui-text (bluesky--error-message error) :face 'bluesky-error))
+       (when-let* ((hit-warning (and (not loading)
+                                     (null error)
+                                     (bluesky-filter--hit-rate-warning
+                                      evaluated cursor pages-scanned))))
+         (vui-text hit-warning :face 'bluesky-filter-warning-face))
        (when (and loading (null items) (null status-message))
          (vui-text "Loading..." :face 'bluesky-muted))
        (if items

@@ -939,17 +939,19 @@
          root
          edit-buf)
     (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
-               (lambda (_h _u _s _spec &optional _c _p _seen)
+               (lambda (_h _u _s _spec &optional cursor _p _seen)
                  (futur-done
-                  (list :cursor "next-cur"
+                  (list :cursor (if cursor nil "next-cur")
                         :pages-scanned 1
                         :evaluated
-                        (list (cons p-keep '(:passed t :stage decision :reason nil
-                                             :summary "about-emacs=0.95"
-                                             :scores ((about-emacs . 0.95))))
-                              (cons p-job '(:passed t :stage decision :reason nil
-                                            :summary "about-emacs=0.90"
-                                            :scores ((about-emacs . 0.90)))))))))
+                        (if cursor
+                            nil
+                          (list (cons p-keep '(:passed t :stage decision :reason nil
+                                               :summary "about-emacs=0.95"
+                                               :scores ((about-emacs . 0.95))))
+                                (cons p-job '(:passed t :stage decision :reason nil
+                                              :summary "about-emacs=0.90"
+                                              :scores ((about-emacs . 0.90))))))))))
               ((symbol-function 'llm-chat-async)
                (lambda (_p _prompt ok-cb err-cb &rest _args)
                  (let ((resp (pop chat-responses)))
