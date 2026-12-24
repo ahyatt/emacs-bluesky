@@ -594,7 +594,6 @@
               (setq-local bluesky-post-edit-initial-text "Original text")
               (insert "Updated text")
               (bluesky-post-submit))
-            (accept-process-output nil 0.05)
             (should (stringp warned))
             (should (string-match-p "AppView" warned))
             (should (eq refreshed src))
