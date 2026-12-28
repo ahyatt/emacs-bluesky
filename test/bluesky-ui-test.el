@@ -151,7 +151,8 @@
           (vui-render (bluesky-ui-author (list :avatar "local-image"))
                       (current-buffer))
           (let ((spec (get-text-property (point-min) 'display)))
-            (should (equal (plist-get (cdr spec) :height) '(1 . ch)))
+            (should (equal (plist-get (cdr spec) :height) '(1.2 . em)))
+            (should (eq (plist-get (cdr spec) :ascent) 'center))
             (should-not (plist-member (cdr spec) :max-height))))
         (should-not (plist-member (cdr image) :max-height))))))
 
@@ -212,13 +213,15 @@
                       nil
                       2)
      (current-buffer))
-    (goto-char (point-min))
-    (search-forward "first paragraph")
-    (should (equal (get-text-property (match-beginning 0) 'line-prefix)
-                   "    "))
-    (search-forward "second paragraph")
-    (should (equal (get-text-property (match-beginning 0) 'line-prefix)
-                   "    "))))
+    (let ((expected (bluesky-ui--thread-prefix 2)))
+      (should expected)
+      (goto-char (point-min))
+      (search-forward "first paragraph")
+      (should (equal (get-text-property (match-beginning 0) 'line-prefix)
+                     expected))
+      (search-forward "second paragraph")
+      (should (equal (get-text-property (match-beginning 0) 'line-prefix)
+                     expected)))))
 
 (ert-deftest bluesky-ui-post-sets-thread-fold-properties ()
   (with-temp-buffer
@@ -331,11 +334,12 @@
                       :likeCount 4
                       :embed (list :$type "app.bsky.embed.record#view"
                                    :record quote))))
+         (stats-prefix (concat "1 reply" (bluesky-ui--stats-separator) "2 reposts"))
          (rendered (bluesky-ui-test--render-string
                     (bluesky-ui-post nil post))))
     (should (string-match-p "parent text" rendered))
     (should (string-match-p "Quoted post" rendered))
-    (should (< (string-match-p "1 reply  |  2 reposts" rendered)
+    (should (< (string-match-p (regexp-quote stats-prefix) rendered)
                (string-match-p "Quoted post" rendered)))))
 
 (ert-deftest bluesky-ui-post-media-renders-before-stats ()
@@ -351,12 +355,13 @@
                         :embed (list :$type "app.bsky.embed.images#view"
                                      :images
                                      (vector (list :thumb "https://example.test/image.jpg"))))))
+           (stats-prefix (concat "1 reply" (bluesky-ui--stats-separator) "2 reposts"))
            (rendered (bluesky-ui-test--render-string
                       (bluesky-ui-post nil post))))
       (should (string-match-p "parent text" rendered))
       (should (string-match-p "\\[image\\]" rendered))
       (should (< (string-match-p "\\[image\\]" rendered)
-                 (string-match-p "1 reply  |  2 reposts" rendered))))))
+                 (string-match-p (regexp-quote stats-prefix) rendered))))))
 
 (ert-deftest bluesky-ui-post-record-with-media-splits-around-stats ()
   (cl-letf (((symbol-function 'bluesky-ui--async-image-node)
@@ -377,13 +382,14 @@
                                            :images
                                            (vector (list :thumb "https://example.test/image.jpg")))
                               :record quote))))
+           (stats-prefix (concat "1 reply" (bluesky-ui--stats-separator) "2 reposts"))
            (rendered (bluesky-ui-test--render-string
                       (bluesky-ui-post nil post))))
       (should (string-match-p "\\[image\\]" rendered))
       (should (string-match-p "Quoted post" rendered))
       (should (< (string-match-p "\\[image\\]" rendered)
-                 (string-match-p "1 reply  |  2 reposts" rendered)))
-      (should (< (string-match-p "1 reply  |  2 reposts" rendered)
+                 (string-match-p (regexp-quote stats-prefix) rendered)))
+      (should (< (string-match-p (regexp-quote stats-prefix) rendered)
                  (string-match-p "Quoted post" rendered))))))
 
 (ert-deftest bluesky-ui-unhydrated-embed-record-renders-clean-placeholder ()
@@ -469,10 +475,18 @@
       (vui-render (bluesky-ui-post nil post "item-1") (current-buffer))
       (should (> (point-max) (point-min)))
       (should (= (char-before (point-max)) ?\n))
-      (should (null (next-single-property-change
-                     (point-min) 'bluesky-item-id)))
-      (should (equal (get-text-property (point-min) 'bluesky-item-id)
-                     "item-1")))))
+      ;; Leading separator sits outside the navigable highlight block while
+      ;; still belonging to the thread fold block.
+      (should-not (get-text-property (point-min) 'bluesky-item-id))
+      (should (equal (get-text-property (point-min) 'bluesky-thread-block-id)
+                     "item-1"))
+      (let ((body-start (next-single-property-change
+                         (point-min) 'bluesky-item-id)))
+        (should body-start)
+        (should (equal (get-text-property body-start 'bluesky-item-id)
+                       "item-1"))
+        (should (null (next-single-property-change
+                       body-start 'bluesky-item-id)))))))
 
 (ert-deftest bluesky-ui-quoted-post-keeps-contiguous-ranges-and-line-prefix ()
   (let* ((quote (bluesky-ui-test--record-view
@@ -487,10 +501,13 @@
     (with-temp-buffer
       (vui-render (bluesky-ui-post nil post "parent") (current-buffer))
       (should (= (char-before (point-max)) ?\n))
-      (let* ((quote-start (next-single-property-change
-                           (point-min) 'bluesky-item-id)))
+      (let* ((parent-start (next-single-property-change
+                            (point-min) 'bluesky-item-id))
+             (quote-start (next-single-property-change
+                           parent-start 'bluesky-item-id)))
+        (should parent-start)
         (should quote-start)
-        (should (equal (get-text-property (point-min) 'bluesky-item-id)
+        (should (equal (get-text-property parent-start 'bluesky-item-id)
                        "parent"))
         (should (= (char-before quote-start) ?\n))
         (should (equal (get-text-property quote-start 'bluesky-item-id)
@@ -501,7 +518,8 @@
         (goto-char quote-start)
         (search-forward "quoted body\n")
         (should (= (char-after (point)) ?\n))
-        (should (string-match-p "| " (get-text-property (point) 'line-prefix)))))))
+        (should (equal (get-text-property (point) 'line-prefix)
+                       (bluesky-ui--quote-prefix 0)))))))
 
 (ert-deftest bluesky-ui-post-with-blocked-quote-ends-with-item-newline ()
   (let ((post (append
@@ -511,10 +529,13 @@
     (with-temp-buffer
       (vui-render (bluesky-ui-post nil post "parent") (current-buffer))
       (should (string-match-p "\\[blocked quoted record\\]\n\\'" (buffer-string)))
-      (should (null (next-single-property-change
-                     (point-min) 'bluesky-item-id)))
-      (should (equal (get-text-property (point-min) 'bluesky-item-id)
-                     "parent")))))
+      (let ((body-start (next-single-property-change
+                         (point-min) 'bluesky-item-id)))
+        (should body-start)
+        (should (equal (get-text-property body-start 'bluesky-item-id)
+                       "parent"))
+        (should (null (next-single-property-change
+                       body-start 'bluesky-item-id)))))))
 
 (ert-deftest bluesky-ui-notification-marks-entire-block-contiguously ()
   (let ((notification
@@ -527,10 +548,79 @@
       (vui-render (bluesky-ui-notification nil notification "notif-1")
                   (current-buffer))
       (should (= (char-before (point-max)) ?\n))
-      (should (null (next-single-property-change
-                     (point-min) 'bluesky-item-id)))
-      (should (equal (get-text-property (point-min) 'bluesky-item-id)
-                     "notif-1")))))
+      (should-not (get-text-property (point-min) 'bluesky-item-id))
+      (let ((body-start (next-single-property-change
+                         (point-min) 'bluesky-item-id)))
+        (should body-start)
+        (should (equal (get-text-property body-start 'bluesky-item-id)
+                       "notif-1"))
+        (should (null (next-single-property-change
+                       body-start 'bluesky-item-id)))))))
+
+(ert-deftest bluesky-ui-post-renders-repost-header ()
+  (let* ((post (append (bluesky-ui-test--post "at://did/post/1" "shared text")
+                       (list :bluesky-repost-by
+                             (list :displayName "Ada Lovelace"
+                                   :handle "ada.dev"))))
+         (rendered (bluesky-ui-test--render-string
+                    (bluesky-ui-post nil post "item-1" 0 t))))
+    (should (string-match-p "Reposted by Ada Lovelace\nAuthor" rendered))))
+
+(ert-deftest bluesky-ui-post-continuation-omits-separator-and-author-header ()
+  (let* ((post (bluesky-model-post-with-continuation
+                (bluesky-ui-test--post "at://did/post/2" "part two")
+                t))
+         (rendered (bluesky-ui-test--render-string
+                    (bluesky-ui-post nil post "item-2"))))
+    (should (string-match-p "part two" rendered))
+    (should-not (string-match-p "Author" rendered))
+    (should-not (string-match-p "───\\|---" rendered))))
+
+(ert-deftest bluesky-ui-post-continuation-preserves-repost-header ()
+  (let* ((post (bluesky-model-post-with-continuation
+                (append (bluesky-ui-test--post "at://did/post/2" "part two")
+                        (list :bluesky-repost-by
+                              (list :displayName "Ada Lovelace"
+                                    :handle "ada.dev")))
+                t))
+         (rendered (bluesky-ui-test--render-string
+                    (bluesky-ui-post nil post "item-2"))))
+    (should (string-match-p "Reposted by Ada Lovelace" rendered))
+    (should (string-match-p "part two" rendered))
+    (should-not (string-match-p "Author" rendered))))
+
+(ert-deftest bluesky-ui-external-renders-domain-and-card-prefix ()
+  (with-temp-buffer
+    (vui-render
+     (bluesky-ui-external
+      nil
+      (list :uri "https://www.docs.bsky.app/docs/advanced-guides/posts"
+            :title "Posts Guide"
+            :description "AT Protocol post structure")
+      nil)
+     (current-buffer))
+    (let ((text (buffer-string)))
+      (should (string-match-p "docs\\.bsky\\.app" text))
+      (should (string-match-p "Posts Guide" text))
+      (should (string-match-p "AT Protocol post structure" text))
+      (goto-char (point-min))
+      (search-forward "Posts Guide")
+      (should (equal (get-text-property (match-beginning 0) 'line-prefix)
+                     (bluesky-ui--external-prefix nil))))))
+
+(ert-deftest bluesky-ui-graphic-prefixes-use-pixel-bars ()
+  (cl-letf (((symbol-function 'bluesky-ui--graphic-p) (lambda () t)))
+    (let ((thread-pref (bluesky-ui--thread-prefix 1))
+          (quote-pref (bluesky-ui--quote-prefix 0))
+          (ext-pref (bluesky-ui--external-prefix nil)))
+      (should-not (string-match-p "[|│]" thread-pref))
+      (should-not (string-match-p "[|│]" quote-pref))
+      (should-not (string-match-p "[|│]" ext-pref))
+      (should (eq (get-text-property 1 'face thread-pref) 'bluesky-thread-bar))
+      (should (eq (get-text-property 1 'face quote-pref) 'bluesky-quote-bar))
+      (should (eq (get-text-property 1 'face ext-pref) 'bluesky-external-bar))
+      (should (equal (get-text-property 1 'display quote-pref)
+                     '(space :width (3)))))))
 
 (provide 'bluesky-ui-test)
 

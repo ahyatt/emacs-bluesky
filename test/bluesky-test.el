@@ -415,9 +415,10 @@
       (should-not rerender-called)
       (should-not (search-forward old-stats nil t))
       (goto-char (point-min))
-      (should (search-forward
-               "0 replies  |  0 reposts  |  0 quotes  |  3 likes  |  liked"
-               nil t))
+      (let ((expected (bluesky-ui--stats-text
+                       (bluesky--post-with-updated-action
+                        post 'like t "at://did/like/1"))))
+        (should (search-forward expected nil t)))
       (let* ((state (vui-instance-state root))
              (updated-post (car (plist-get state :posts)))
              (updated-item-post (plist-get (car (plist-get state :items)) :post)))
@@ -483,17 +484,17 @@
                  "@author.test")))
       (should (equal (bluesky--read-actor) "author.test")))))
 
-(defun bluesky-test--post-view (uri)
-  "Return a minimal post view for URI."
+(defun bluesky-test--post-view (uri &optional author-did)
+  "Return a minimal post view for URI, optionally authored by AUTHOR-DID."
   (list :uri uri
         :cid (concat uri "-cid")
-        :author (list :did "did:plc:author")
+        :author (list :did (or author-did (format "did:plc:author-%s" uri)))
         :record (list :text uri
                       :createdAt "2026-05-25T00:00:00Z")))
 
-(defun bluesky-test--reply-post-view (uri root-uri parent-uri)
+(defun bluesky-test--reply-post-view (uri root-uri parent-uri &optional author-did)
   "Return a minimal reply post view for URI."
-  (let ((post (bluesky-test--post-view uri)))
+  (let ((post (bluesky-test--post-view uri author-did)))
     (plist-put
      post :record
      (plist-put (plist-get post :record)
@@ -1598,25 +1599,23 @@
     (with-temp-buffer
       (bluesky-mode)
       (vui-render
-       (vui-list (list (list :id "p1" :post post1 :depth 0)
-                       (list :id "p2" :post post2 :depth 0))
-                 (lambda (item)
-                   (bluesky-ui-post nil
-                                    (plist-get item :post)
-                                    (plist-get item :id)
-                                    (plist-get item :depth)))
-                 (lambda (item) (plist-get item :id))
-                 :spacing 0)
+       (bluesky-ui-item-list
+        (list (list :id "p1" :post post1 :depth 0)
+              (list :id "p2" :post post2 :depth 0))
+        (lambda (item)
+          (bluesky-ui-post nil
+                           (plist-get item :post)
+                           (plist-get item :id)
+                           (plist-get item :depth)))
+        (lambda (item) (plist-get item :id)))
        (current-buffer))
       ;; Highlighting a regular post produces a single overlay covering every
-      ;; line including its trailing newline, leaving the inter-post blank
-      ;; line unhighlighted.
+      ;; line including its trailing newline, leaving the separator outside.
       (bluesky--highlight-selected "p1")
       (should (= (length bluesky-current-post-overlay) 1))
       (let ((ov (car bluesky-current-post-overlay)))
-        (should (= (overlay-start ov) (point-min)))
+        (should (> (overlay-start ov) (point-min)))
         (should (= (char-before (overlay-end ov)) ?\n))
-        (should (= (char-after (overlay-end ov)) ?\n))
         (should-not (get-text-property (overlay-end ov) 'bluesky-item-id)))
       ;; Highlighting a newly loaded parent post and selecting its quoted post
       ;; at EOF each produce a single contiguous overlay ending with a newline.
@@ -1629,6 +1628,152 @@
       (let ((quote-ov (car bluesky-current-post-overlay)))
         (should (= (overlay-end quote-ov) (point-max)))
         (should (= (char-before (overlay-end quote-ov)) ?\n))))))
+
+(ert-deftest bluesky-arrange-post-tree-combines-self-threads ()
+  (let* ((ada "did:plc:ada")
+         (bob "did:plc:bob")
+         (carol "did:plc:carol")
+         (p1 (bluesky-test--post-view "at://ada/1" ada))
+         (p2 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://ada/2" "at://ada/1" "at://ada/1" ada)
+              "at://ada/1"))
+         (p3 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://ada/3" "at://ada/1" "at://ada/2" ada)
+              "at://ada/2"))
+         (bob-reply (bluesky--post-with-context-parent
+                     (bluesky-test--reply-post-view "at://bob/1" "at://ada/1" "at://ada/3" bob)
+                     "at://ada/3"))
+         (carol-reply (bluesky--post-with-context-parent
+                       (bluesky-test--reply-post-view "at://carol/1" "at://ada/1" "at://ada/1" carol)
+                       "at://ada/1")))
+    (let* ((bluesky-combine-self-threads t)
+           (arranged (bluesky--arrange-post-tree
+                      (list p1 carol-reply p2 p3 bob-reply))))
+      (should (equal (mapcar #'bluesky--post-uri arranged)
+                     '("at://ada/1" "at://ada/2" "at://ada/3"
+                       "at://bob/1" "at://carol/1")))
+      (should (equal (mapcar #'bluesky--feed-post-depth arranged)
+                     '(0 1 2 3 1)))
+      (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged)
+                     '(0 0 0 1 1)))
+      (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+                     '(nil t t nil nil))))
+    (let* ((bluesky-combine-self-threads nil)
+           (arranged (bluesky--arrange-post-tree
+                      (list p1 p2 p3 bob-reply))))
+      (should (equal (mapcar #'bluesky--feed-post-depth arranged)
+                     '(0 1 2 3)))
+      (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged)
+                     '(0 1 2 3)))
+      (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+                     '(nil nil nil nil))))))
+
+(ert-deftest bluesky-arrange-post-tree-keeps-header-after-quoted-self-thread ()
+  (let* ((ada "did:plc:ada")
+         (quote-rec (list :$type "app.bsky.embed.record#viewRecord"
+                          :uri "at://other/q1" :cid "cid-q1"
+                          :author (list :did "did:plc:other" :handle "other.test")
+                          :value (list :text "quoted" :createdAt "2026-05-20T00:00:00Z")))
+         (p1 (append (bluesky-test--post-view "at://ada/1" ada)
+                     (list :embed (list :$type "app.bsky.embed.record#view"
+                                        :record quote-rec))))
+         (p2 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://ada/2" "at://ada/1" "at://ada/1" ada)
+              "at://ada/1"))
+         (bluesky-combine-self-threads t)
+         (arranged (bluesky--arrange-post-tree (list p1 p2))))
+    ;; Stays unindented at visual depth 0 while keeping logical depth 1,
+    ;; and keeps its author header since p1 ends with another author's quote.
+    (should (equal (mapcar #'bluesky--feed-post-depth arranged) '(0 1)))
+    (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged) '(0 0)))
+    (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+                   '(nil nil)))))
+
+(ert-deftest bluesky-arrange-post-tree-requires-direct-reply-to-combine ()
+  (let* ((ada "did:plc:ada")
+         (p1 (bluesky-test--post-view "at://ada/1" ada))
+         ;; Same author attached to p1 via fallback context hint because its
+         ;; actual record parent ("at://bob/missing") is absent from the feed.
+         (p2 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view
+               "at://ada/2" "at://ada/1" "at://bob/missing" ada)
+              "at://ada/1"))
+         (bluesky-combine-self-threads t)
+         (arranged (bluesky--arrange-post-tree (list p1 p2))))
+    ;; Context hint still places p2 under p1, but it is NOT combined.
+    (should (equal (mapcar #'bluesky--post-uri arranged)
+                   '("at://ada/1" "at://ada/2")))
+    (should (equal (mapcar #'bluesky--feed-post-depth arranged) '(0 1)))
+    (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged) '(0 1)))
+    (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+                   '(nil nil)))))
+
+(ert-deftest bluesky-fold-and-navigation-preserve-ancestry-for-self-replies ()
+  (let* ((ada "did:plc:ada")
+         (bob "did:plc:bob")
+         (carol "did:plc:carol")
+         (a1 (bluesky-test--post-view "at://ada/1" ada))
+         (a2 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://ada/2" "at://ada/1" "at://ada/1" ada)
+              "at://ada/1"))
+         (c1 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://carol/1" "at://ada/1" "at://ada/2" carol)
+              "at://ada/2"))
+         (b1 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://bob/1" "at://ada/1" "at://ada/1" bob)
+              "at://ada/1"))
+         (bluesky-combine-self-threads t)
+         (thread-items
+          (bluesky-model-flatten-thread
+           (list :post a1
+                 :replies (vector
+                           (list :post b1)
+                           (list :post a2
+                                 :replies (vector (list :post c1)))))))
+         (timeline-items
+          (bluesky--flatten-feed-posts
+           (bluesky--arrange-post-tree (list a1 b1 a2 c1)))))
+    (dolist (items (list thread-items timeline-items))
+      (let* ((id-a1 (plist-get (nth 0 items) :id))
+             (id-a2 (plist-get (nth 1 items) :id))
+             (id-c1 (plist-get (nth 2 items) :id))
+             (id-b1 (plist-get (nth 3 items) :id)))
+        (should (equal (mapcar (lambda (it) (plist-get it :depth)) items)
+                       '(0 1 2 1)))
+        (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) items)
+                       '(0 0 1 1)))
+        (with-temp-buffer
+          (bluesky-mode)
+          (setq-local bluesky-feed-root
+                      (vui-instance--create
+                       :state (list :items items :selected-id id-a1)))
+          ;; Folding root A1 covers its self-reply A2, A2's child C1, and B1.
+          (should (equal (bluesky--thread-descendant-item-ids id-a1)
+                         (list id-a2 id-c1 id-b1)))
+          (let ((bluesky-thread-folded-item-ids (list id-a1)))
+            (should (equal (bluesky--visible-item-ids items)
+                           (list id-a1))))
+          ;; Folding self-reply A2 covers only C1, never sibling reply B1.
+          (should (equal (bluesky--thread-descendant-item-ids id-a2)
+                         (list id-c1)))
+          (let ((bluesky-thread-folded-item-ids (list id-a2)))
+            (should (equal (bluesky--visible-item-ids items)
+                           (list id-a1 id-a2 id-b1)))))))))
+
+(ert-deftest bluesky-feed-response-preserves-repost-attribution ()
+  (let* ((post (bluesky-test--post-view "at://did/post/1"))
+         (reposter (list :did "did:plc:ada" :handle "ada.dev"
+                         :displayName "Ada Lovelace"))
+         (response
+          (list :feed
+                (vector
+                 (list :post post
+                       :reason (list :$type "app.bsky.feed.defs#reasonRepost"
+                                     :by reposter)))))
+         (feed-posts (bluesky--feed-response-posts response))
+         (timeline-posts (bluesky--timeline-response-posts response)))
+    (should (equal (plist-get (car feed-posts) :bluesky-repost-by) reposter))
+    (should (equal (plist-get (car timeline-posts) :bluesky-repost-by) reposter))))
 
 (provide 'bluesky-test)
 
