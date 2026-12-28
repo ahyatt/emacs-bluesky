@@ -326,82 +326,78 @@ indented reply."
         (author-b (bluesky-model-post-author-id post-b)))
     (and author-a author-b (equal author-a author-b))))
 
-(defun bluesky-model-post-with-continuation (post continuation)
-  "Return a copy of POST annotated with `:bluesky-continuation' CONTINUATION."
-  (plist-put (copy-sequence post) :bluesky-continuation (and continuation t)))
-
-(defun bluesky-model-post-continuation-p (post)
-  "Return non-nil when POST is a same-author continuation of the previous post."
-  (plist-get post :bluesky-continuation))
+(defun bluesky-model-order-replies
+    (parent-post replies &optional post-fn direct-p)
+  "Order REPLIES to PARENT-POST, placing a direct self-reply first when enabled.
+POST-FN extracts a post view from each element of REPLIES (defaults to
+`identity').  When DIRECT-P is non-nil, it must return non-nil for a reply
+to qualify as a direct self-reply."
+  (let* ((post-fn (or post-fn #'identity))
+         (self-reply
+          (and bluesky-combine-self-threads
+               parent-post
+               (cl-find-if
+                (lambda (reply)
+                  (let ((reply-post (funcall post-fn reply)))
+                    (and reply-post
+                         (or (null direct-p)
+                             (funcall direct-p reply))
+                         (bluesky-model-same-author-p
+                          parent-post reply-post))))
+                replies))))
+    (if self-reply
+        (cons self-reply (cl-remove self-reply replies :test #'eq :count 1))
+      replies)))
 
 (defun bluesky-model-flatten-posts
-    (posts &optional depth render parent-id seen visual-depth)
+    (posts &optional depth render parent-id seen reply-to-uri)
   "Return a flat list of navigable POSTS.
 DEPTH is the logical reply-tree depth for POSTS.
 RENDER is non-nil when POSTS should be rendered as top-level list entries.
 PARENT-ID identifies the parent navigation item.
 SEEN tracks generated item identifiers.
-VISUAL-DEPTH is the visual indentation depth (defaults to DEPTH)."
+REPLY-TO-URI, when non-nil, records the confirmed direct parent post URI."
   (let ((depth (or depth 0))
-        (visual-depth (or visual-depth depth 0))
         (seen (or seen (make-hash-table :test 'equal)))
         items)
     (dolist (post posts (nreverse items))
       (let ((id (bluesky-model--unique-item-id
                  (bluesky-model-item-id post parent-id)
                  seen)))
-        (push (list :id id :post post :depth depth
-                    :visual-depth visual-depth :render render)
+        (push (append (list :id id :post post :depth depth :render render)
+                      (when reply-to-uri
+                        (list :reply-to-uri reply-to-uri)))
               items)
         (dolist (quote (bluesky-model-flatten-posts
                         (bluesky-model-post-quote-posts post)
                         (1+ depth)
                         nil
                         id
-                        seen
-                        (1+ visual-depth)))
+                        seen))
           (push quote items))))))
 
-(defun bluesky-model-flatten-thread
-    (thread &optional depth seen continuation visual-depth)
+(defun bluesky-model-flatten-thread (thread &optional depth seen reply-to-uri)
   "Return a flat, depth-first list of posts from THREAD.
 THREAD is an `app.bsky.feed.defs#threadViewPost' shape.
 DEPTH is the logical reply-tree depth for THREAD.
 SEEN tracks generated item identifiers.
-CONTINUATION non-nil marks THREAD's post as a same-author continuation.
-VISUAL-DEPTH is the visual indentation depth (defaults to DEPTH)."
+REPLY-TO-URI, when non-nil, records the direct parent post URI."
   (let* ((depth (or depth 0))
-         (visual-depth (or visual-depth depth))
          (seen (or seen (make-hash-table :test 'equal)))
          (post (plist-get thread :post))
-         (replies (append (plist-get thread :replies) nil))
-         (self-reply
-          (and bluesky-combine-self-threads
-               post
-               (cl-find-if (lambda (reply)
-                             (bluesky-model-same-author-p
-                              post (plist-get reply :post)))
-                           replies)))
-         (other-replies (if self-reply
-                            (cl-remove self-reply replies :test #'eq :count 1)
-                          replies))
+         (post-uri (plist-get post :uri))
+         (replies (bluesky-model-order-replies
+                   post
+                   (append (plist-get thread :replies) nil)
+                   (lambda (reply) (plist-get reply :post))))
          items)
     (when post
-      (let ((annotated (if continuation
-                           (bluesky-model-post-with-continuation post t)
-                         post)))
-        (dolist (item (bluesky-model-flatten-posts
-                       (list annotated) depth t nil seen visual-depth))
-          (push item items))))
-    (when self-reply
+      (dolist (item (bluesky-model-flatten-posts
+                     (list post) depth t nil seen reply-to-uri))
+        (push item items)))
+    (dolist (reply replies)
       (dolist (child (bluesky-model-flatten-thread
-                      self-reply (1+ depth) seen
-                      (null (bluesky-model-post-quote-posts post))
-                      visual-depth))
-        (push child items)))
-    (dolist (reply other-replies)
-      (dolist (child (bluesky-model-flatten-thread
-                      reply (1+ depth) seen nil (1+ visual-depth)))
+                      reply (1+ depth) seen post-uri))
         (push child items)))
     (nreverse items)))
 
@@ -416,29 +412,16 @@ VISUAL-DEPTH is the visual indentation depth (defaults to DEPTH)."
 (defun bluesky-model-thread-items (thread)
   "Return a flat list of renderable items for THREAD, including ancestors."
   (let ((seen (make-hash-table :test 'equal))
-        prev-post
+        prev-uri
         items)
     (dolist (ancestor (bluesky-model-thread-ancestors thread))
-      (let ((post (plist-get ancestor :post)))
-        (when post
-          (let* ((cont (and bluesky-combine-self-threads
-                            prev-post
-                            (bluesky-model-same-author-p prev-post post)
-                            (null (bluesky-model-post-quote-posts prev-post))))
-                 (annotated (if cont
-                                (bluesky-model-post-with-continuation post t)
-                              post)))
-            (dolist (item (bluesky-model-flatten-posts
-                           (list annotated) 0 t nil seen 0))
-              (push item items))
-            (setq prev-post post)))))
-    (let* ((root-post (plist-get thread :post))
-           (root-cont (and bluesky-combine-self-threads
-                           prev-post root-post
-                           (bluesky-model-same-author-p prev-post root-post)
-                           (null (bluesky-model-post-quote-posts prev-post)))))
-      (append (nreverse items)
-              (bluesky-model-flatten-thread thread 0 seen root-cont 0)))))
+      (when-let* ((post (plist-get ancestor :post)))
+        (dolist (item (bluesky-model-flatten-posts
+                       (list post) 0 t nil seen prev-uri))
+          (push item items))
+        (setq prev-uri (plist-get post :uri))))
+    (append (nreverse items)
+            (bluesky-model-flatten-thread thread 0 seen prev-uri))))
 
 (provide 'bluesky-model)
 

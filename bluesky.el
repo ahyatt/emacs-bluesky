@@ -1131,7 +1131,7 @@ like and repost actions."
 
 (defun bluesky--update-current-post-state (target-uri updater)
   "Update TARGET-URI in the active Bluesky component state with UPDATER.
-Return a list of display updates shaped as (ITEM-ID OLD-STATS NEW-STATS)."
+Return a list of display updates shaped as (ITEM-ID . UPDATED-POST)."
   (when (and target-uri bluesky-feed-root)
     (let* ((state (copy-sequence (vui-instance-state bluesky-feed-root)))
            (items (plist-get state :items))
@@ -1178,41 +1178,20 @@ Return a list of display updates shaped as (ITEM-ID OLD-STATS NEW-STATS)."
                     (when updated-post
                       (setq updated-item
                             (plist-put updated-item :post updated-post))
-                      (let ((old-stats (and post (bluesky-ui--stats-text post)))
-                            (new-stats (bluesky-ui--stats-text updated-post)))
-                        (when (and old-stats
-                                   (not (equal old-stats new-stats)))
-                          (push (list (plist-get item :id)
-                                      old-stats
-                                      new-stats)
-                                display-updates))))
+                      (when (and (equal (plist-get updated-post :uri)
+                                        target-uri)
+                                 (not (equal updated-post post)))
+                        (push (cons (plist-get item :id) updated-post)
+                              display-updates)))
                     updated-item))
                 items))))
       (setf (vui-instance-state bluesky-feed-root) state)
       (nreverse display-updates))))
 
-(defun bluesky--replace-post-stats (item-id old-stats new-stats)
-  "Replace OLD-STATS with NEW-STATS in the rendered ITEM-ID ranges."
-  (let ((inhibit-read-only t))
-    (save-excursion
-      (dolist (bounds (bluesky--item-bounds item-id))
-        (let ((end (copy-marker (cdr bounds) t)))
-          (unwind-protect
-              (progn
-                (goto-char (car bounds))
-                (while (search-forward old-stats end t)
-                  (let ((props (text-properties-at (match-beginning 0)))
-                        (start (match-beginning 0)))
-                    (replace-match "" t t)
-                    (goto-char start)
-                    (insert (bluesky-ui--propertize-stats new-stats props)))))
-            (set-marker end nil)))))))
-
 (defun bluesky--apply-post-action-display-updates (updates)
   "Apply rendered stats UPDATES returned by `bluesky--update-current-post-state'."
   (dolist (update updates)
-    (pcase-let ((`(,item-id ,old-stats ,new-stats) update))
-      (bluesky--replace-post-stats item-id old-stats new-stats))))
+    (bluesky-ui-update-post-stats (car update) (cdr update))))
 
 (defun bluesky--run-post-action (description future &optional on-success)
   "Run FUTURE for a post action described by DESCRIPTION.
@@ -1576,11 +1555,6 @@ POST, when present, is used to build a friendlier buffer name."
   "Return POST's logical timeline reply depth."
   (or (plist-get post :bluesky-timeline-depth) 0))
 
-(defun bluesky--feed-post-visual-depth (post)
-  "Return POST's visual timeline indentation depth."
-  (or (plist-get post :bluesky-visual-depth)
-      (bluesky--feed-post-depth post)))
-
 (defun bluesky--feed-post-new-p (post)
   "Return non-nil when POST was introduced by the most recent load."
   (plist-get post :bluesky-new-post))
@@ -1590,15 +1564,17 @@ POST, when present, is used to build a friendlier buffer name."
   (let ((seen (make-hash-table :test #'equal))
         items)
     (dolist (post posts items)
-      (setq items
-            (append items
-                    (bluesky-model-flatten-posts
-                     (list post)
-                     (bluesky--feed-post-depth post)
-                     t
-                     nil
-                     seen
-                     (bluesky--feed-post-visual-depth post)))))))
+      (let ((depth (bluesky--feed-post-depth post)))
+        (setq items
+              (append items
+                      (bluesky-model-flatten-posts
+                       (list post)
+                       depth
+                       t
+                       nil
+                       seen
+                       (and (> depth 0)
+                            (bluesky--post-reply-parent-uri post)))))))))
 
 (defun bluesky--post-uri (post)
   "Return POST's AT URI, if present."
@@ -1647,10 +1623,6 @@ POST, when present, is used to build a friendlier buffer name."
   "Return a copy of POST annotated with logical reply DEPTH."
   (plist-put (copy-sequence post) :bluesky-timeline-depth depth))
 
-(defun bluesky--post-with-visual-depth (post depth)
-  "Return a copy of POST annotated for visual indentation at DEPTH."
-  (plist-put (copy-sequence post) :bluesky-visual-depth depth))
-
 (defun bluesky--post-with-context-parent (post parent-uri)
   "Return a copy of POST annotated with timeline context PARENT-URI."
   (let ((copy (copy-sequence post)))
@@ -1679,10 +1651,9 @@ in the loaded posts."
 (defun bluesky--arrange-post-tree (posts)
   "Return unique POSTS arranged so context descendants follow shown ancestors.
 The result is still a flat list of post views, with `:bluesky-timeline-depth'
-set to each post's logical reply depth and `:bluesky-visual-depth' set to its
-visual indentation depth.  When `bluesky-combine-self-threads' is non-nil, a
-confirmed direct self-reply by the same author keeps its parent's visual depth
-and is marked `:bluesky-continuation' while still advancing logical depth."
+set to each post's logical reply depth.  Direct self-replies are ordered ahead
+of other replies via `bluesky-model-order-replies' so `bluesky-ui-post-list'
+can render self-threads sequentially."
   (let ((post-table (make-hash-table :test #'equal))
         ordered roots)
     (dolist (post posts)
@@ -1704,50 +1675,27 @@ and is marked `:bluesky-continuation' while still advancing logical depth."
       (let (result
             (rendered (make-hash-table :test #'equal)))
         (cl-labels ((emit
-                      (post depth &optional visual-depth continuation)
-                      (let ((uri (bluesky--post-uri post))
-                            (visual-depth (or visual-depth depth)))
+                      (post depth)
+                      (let ((uri (bluesky--post-uri post)))
                         (unless (and uri (gethash uri rendered))
                           (when uri
                             (puthash uri t rendered))
-                          (push (bluesky--post-with-visual-depth
-                                 (bluesky--post-with-timeline-depth
-                                  (bluesky-model-post-with-continuation
-                                   post continuation)
-                                  depth)
-                                 visual-depth)
+                          (push (bluesky--post-with-timeline-depth post depth)
                                 result)
                           (when uri
-                            (let* ((kids (reverse (gethash uri children)))
-                                   (self-kid
-                                    (and bluesky-combine-self-threads
-                                         (cl-find-if
-                                          (lambda (child)
-                                            (and (bluesky--post-direct-reply-to-p
-                                                  child post)
-                                                 (bluesky-model-same-author-p
-                                                  post child)))
-                                          kids)))
-                                   (other-kids
-                                    (if self-kid
-                                        (cl-remove self-kid kids
-                                                   :test #'eq :count 1)
-                                      kids)))
-                              (when self-kid
-                                (emit self-kid
-                                      (1+ depth)
-                                      visual-depth
-                                      (null (bluesky-model-post-quote-posts
-                                             post))))
-                              (dolist (child other-kids)
-                                (emit child
-                                      (1+ depth)
-                                      (1+ visual-depth)
-                                      nil))))))))
+                            (dolist (child
+                                     (bluesky-model-order-replies
+                                      post
+                                      (reverse (gethash uri children))
+                                      nil
+                                      (lambda (candidate)
+                                        (bluesky--post-direct-reply-to-p
+                                         candidate post))))
+                              (emit child (1+ depth))))))))
           (dolist (root (nreverse roots))
-            (emit root 0 0 nil))
+            (emit root 0))
           (dolist (post ordered)
-            (emit post 0 0 nil)))
+            (emit post 0)))
         (nreverse result)))))
 
 (defun bluesky--clear-new-post-markers (posts)
@@ -2244,15 +2192,7 @@ the next selected-post highlight should not move point."
    (when loading
      (vui-text "Loading..." :face 'bluesky-muted))
    (if items
-       (bluesky-ui-item-list
-        (seq-filter (lambda (item) (plist-get item :render)) items)
-        (lambda (item)
-          (bluesky-ui-post host
-                           (plist-get item :post)
-                           (plist-get item :id)
-                           (or (plist-get item :visual-depth)
-                               (plist-get item :depth))))
-        (lambda (item) (plist-get item :id)))
+       (bluesky-ui-post-list host items)
      (unless loading
        (vui-text empty-message :face 'bluesky-muted)))
    (when cursor
@@ -2327,17 +2267,7 @@ mirror `bluesky--render-paged-feed'."
    (when loading
      (vui-text "Loading..." :face 'bluesky-muted))
    (if items
-       (bluesky-ui-item-list
-        (seq-filter (lambda (item) (plist-get item :render)) items)
-        (lambda (item)
-          (let ((notification (plist-get item :notification))
-                (item-id (plist-get item :id)))
-            (if-let* ((post (plist-get item :post)))
-                (vui-fragment
-                 (bluesky-ui-notification host notification item-id)
-                 (bluesky-ui-post host post item-id nil t))
-              (bluesky-ui-notification host notification item-id))))
-        (lambda (item) (plist-get item :id)))
+       (bluesky-ui-notification-list host items)
      (unless loading
        (vui-text empty-message :face 'bluesky-muted)))
    (when cursor
@@ -2521,15 +2451,7 @@ mirror `bluesky--render-paged-feed'."
      (when loading
        (vui-text "Loading..." :face 'bluesky-muted))
      (if items
-         (bluesky-ui-item-list
-          (seq-filter (lambda (item) (plist-get item :render)) items)
-          (lambda (item)
-            (bluesky-ui-post host
-                             (plist-get item :post)
-                             (plist-get item :id)
-                             (or (plist-get item :visual-depth)
-                                 (plist-get item :depth))))
-          (lambda (item) (plist-get item :id)))
+         (bluesky-ui-post-list host items)
        (unless loading
          (vui-text "No thread posts loaded." :face 'bluesky-muted))))))
 
