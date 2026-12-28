@@ -1910,7 +1910,7 @@ Returns a `futur' that settles once re-evaluation and any backfill complete."
                                         (plist-get item :id)
                                         (plist-get item :depth)))
                      (lambda (item) (plist-get item :id))
-                     :spacing 1)
+                     :spacing 0)
          (unless loading
            (vui-text "No matching posts loaded." :face 'bluesky-muted)))
        (cond

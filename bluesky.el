@@ -2172,7 +2172,7 @@ the next selected-post highlight should not move point."
                                     (plist-get item :id)
                                     (plist-get item :depth)))
                  (lambda (item) (plist-get item :id))
-                 :spacing 1)
+                 :spacing 0)
      (unless loading
        (vui-text empty-message :face 'bluesky-muted)))
    (when cursor
@@ -2249,19 +2249,15 @@ mirror `bluesky--render-paged-feed'."
    (if items
        (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
                  (lambda (item)
-                   (let ((notification (plist-get item :notification)))
-                     (vui-vstack
-                      (bluesky-ui-notification host
-                                               notification
-                                               (plist-get item :id))
-                      (when-let* ((post (plist-get item :post)))
-                        (bluesky-ui-post host
-                                         post
-                                         (plist-get item :id)
-                                         nil
-                                         t)))))
+                   (let ((notification (plist-get item :notification))
+                         (item-id (plist-get item :id)))
+                     (if-let* ((post (plist-get item :post)))
+                         (vui-fragment
+                          (bluesky-ui-notification host notification item-id)
+                          (bluesky-ui-post host post item-id nil t))
+                       (bluesky-ui-notification host notification item-id))))
                  (lambda (item) (plist-get item :id))
-                 :spacing 1)
+                 :spacing 0)
      (unless loading
        (vui-text empty-message :face 'bluesky-muted)))
    (when cursor
@@ -2452,7 +2448,7 @@ mirror `bluesky--render-paged-feed'."
                                       (plist-get item :id)
                                       (plist-get item :depth)))
                    (lambda (item) (plist-get item :id))
-                   :spacing 1)
+                   :spacing 0)
        (unless loading
          (vui-text "No thread posts loaded." :face 'bluesky-muted))))))
 
