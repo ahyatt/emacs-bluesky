@@ -576,6 +576,19 @@
     (should-not (string-match-p "Author" rendered))
     (should-not (string-match-p "───\\|---" rendered))))
 
+(ert-deftest bluesky-ui-post-continuation-preserves-repost-header ()
+  (let* ((post (bluesky-model-post-with-continuation
+                (append (bluesky-ui-test--post "at://did/post/2" "part two")
+                        (list :bluesky-repost-by
+                              (list :displayName "Ada Lovelace"
+                                    :handle "ada.dev")))
+                t))
+         (rendered (bluesky-ui-test--render-string
+                    (bluesky-ui-post nil post "item-2"))))
+    (should (string-match-p "Reposted by Ada Lovelace" rendered))
+    (should (string-match-p "part two" rendered))
+    (should-not (string-match-p "Author" rendered))))
+
 (ert-deftest bluesky-ui-external-renders-domain-and-card-prefix ()
   (with-temp-buffer
     (vui-render

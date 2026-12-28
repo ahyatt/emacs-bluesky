@@ -1653,6 +1653,8 @@
                      '("at://ada/1" "at://ada/2" "at://ada/3"
                        "at://bob/1" "at://carol/1")))
       (should (equal (mapcar #'bluesky--feed-post-depth arranged)
+                     '(0 1 2 3 1)))
+      (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged)
                      '(0 0 0 1 1)))
       (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
                      '(nil t t nil nil))))
@@ -1660,6 +1662,8 @@
            (arranged (bluesky--arrange-post-tree
                       (list p1 p2 p3 bob-reply))))
       (should (equal (mapcar #'bluesky--feed-post-depth arranged)
+                     '(0 1 2 3)))
+      (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged)
                      '(0 1 2 3)))
       (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
                      '(nil nil nil nil))))))
@@ -1678,11 +1682,83 @@
               "at://ada/1"))
          (bluesky-combine-self-threads t)
          (arranged (bluesky--arrange-post-tree (list p1 p2))))
-    ;; Stays unindented at depth 0, but keeps its author header since p1 ends
-    ;; with another author's quoted post.
-    (should (equal (mapcar #'bluesky--feed-post-depth arranged) '(0 0)))
+    ;; Stays unindented at visual depth 0 while keeping logical depth 1,
+    ;; and keeps its author header since p1 ends with another author's quote.
+    (should (equal (mapcar #'bluesky--feed-post-depth arranged) '(0 1)))
+    (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged) '(0 0)))
     (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
                    '(nil nil)))))
+
+(ert-deftest bluesky-arrange-post-tree-requires-direct-reply-to-combine ()
+  (let* ((ada "did:plc:ada")
+         (p1 (bluesky-test--post-view "at://ada/1" ada))
+         ;; Same author attached to p1 via fallback context hint because its
+         ;; actual record parent ("at://bob/missing") is absent from the feed.
+         (p2 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view
+               "at://ada/2" "at://ada/1" "at://bob/missing" ada)
+              "at://ada/1"))
+         (bluesky-combine-self-threads t)
+         (arranged (bluesky--arrange-post-tree (list p1 p2))))
+    ;; Context hint still places p2 under p1, but it is NOT combined.
+    (should (equal (mapcar #'bluesky--post-uri arranged)
+                   '("at://ada/1" "at://ada/2")))
+    (should (equal (mapcar #'bluesky--feed-post-depth arranged) '(0 1)))
+    (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged) '(0 1)))
+    (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+                   '(nil nil)))))
+
+(ert-deftest bluesky-fold-and-navigation-preserve-ancestry-for-self-replies ()
+  (let* ((ada "did:plc:ada")
+         (bob "did:plc:bob")
+         (carol "did:plc:carol")
+         (a1 (bluesky-test--post-view "at://ada/1" ada))
+         (a2 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://ada/2" "at://ada/1" "at://ada/1" ada)
+              "at://ada/1"))
+         (c1 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://carol/1" "at://ada/1" "at://ada/2" carol)
+              "at://ada/2"))
+         (b1 (bluesky--post-with-context-parent
+              (bluesky-test--reply-post-view "at://bob/1" "at://ada/1" "at://ada/1" bob)
+              "at://ada/1"))
+         (bluesky-combine-self-threads t)
+         (thread-items
+          (bluesky-model-flatten-thread
+           (list :post a1
+                 :replies (vector
+                           (list :post b1)
+                           (list :post a2
+                                 :replies (vector (list :post c1)))))))
+         (timeline-items
+          (bluesky--flatten-feed-posts
+           (bluesky--arrange-post-tree (list a1 b1 a2 c1)))))
+    (dolist (items (list thread-items timeline-items))
+      (let* ((id-a1 (plist-get (nth 0 items) :id))
+             (id-a2 (plist-get (nth 1 items) :id))
+             (id-c1 (plist-get (nth 2 items) :id))
+             (id-b1 (plist-get (nth 3 items) :id)))
+        (should (equal (mapcar (lambda (it) (plist-get it :depth)) items)
+                       '(0 1 2 1)))
+        (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) items)
+                       '(0 0 1 1)))
+        (with-temp-buffer
+          (bluesky-mode)
+          (setq-local bluesky-feed-root
+                      (vui-instance--create
+                       :state (list :items items :selected-id id-a1)))
+          ;; Folding root A1 covers its self-reply A2, A2's child C1, and B1.
+          (should (equal (bluesky--thread-descendant-item-ids id-a1)
+                         (list id-a2 id-c1 id-b1)))
+          (let ((bluesky-thread-folded-item-ids (list id-a1)))
+            (should (equal (bluesky--visible-item-ids items)
+                           (list id-a1))))
+          ;; Folding self-reply A2 covers only C1, never sibling reply B1.
+          (should (equal (bluesky--thread-descendant-item-ids id-a2)
+                         (list id-c1)))
+          (let ((bluesky-thread-folded-item-ids (list id-a2)))
+            (should (equal (bluesky--visible-item-ids items)
+                           (list id-a1 id-a2 id-b1)))))))))
 
 (ert-deftest bluesky-feed-response-preserves-repost-attribution ()
   (let* ((post (bluesky-test--post-view "at://did/post/1"))

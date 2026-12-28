@@ -1573,8 +1573,13 @@ POST, when present, is used to build a friendlier buffer name."
           (append (plist-get response :feed) nil)))
 
 (defun bluesky--feed-post-depth (post)
-  "Return POST's timeline display depth."
+  "Return POST's logical timeline reply depth."
   (or (plist-get post :bluesky-timeline-depth) 0))
+
+(defun bluesky--feed-post-visual-depth (post)
+  "Return POST's visual timeline indentation depth."
+  (or (plist-get post :bluesky-visual-depth)
+      (bluesky--feed-post-depth post)))
 
 (defun bluesky--feed-post-new-p (post)
   "Return non-nil when POST was introduced by the most recent load."
@@ -1592,7 +1597,8 @@ POST, when present, is used to build a friendlier buffer name."
                      (bluesky--feed-post-depth post)
                      t
                      nil
-                     seen))))))
+                     seen
+                     (bluesky--feed-post-visual-depth post)))))))
 
 (defun bluesky--post-uri (post)
   "Return POST's AT URI, if present."
@@ -1609,6 +1615,14 @@ POST, when present, is used to build a friendlier buffer name."
 (defun bluesky--post-reply-parent-uri (post)
   "Return POST's record-level reply parent URI, if present."
   (bluesky--strong-ref-uri (plist-get (bluesky--post-reply-ref post) :parent)))
+
+(defun bluesky--post-direct-reply-to-p (child parent)
+  "Return non-nil when CHILD's record directly replies to PARENT."
+  (let ((parent-uri (bluesky--post-uri parent))
+        (reply-parent-uri (bluesky--post-reply-parent-uri child)))
+    (and parent-uri
+         reply-parent-uri
+         (equal reply-parent-uri parent-uri))))
 
 (defun bluesky--post-context-parent-uri (post)
   "Return POST's timeline context parent URI hint, if present."
@@ -1630,8 +1644,12 @@ POST, when present, is used to build a friendlier buffer name."
          (plist-get reply :parent))))
 
 (defun bluesky--post-with-timeline-depth (post depth)
-  "Return a copy of POST annotated for display at DEPTH."
+  "Return a copy of POST annotated with logical reply DEPTH."
   (plist-put (copy-sequence post) :bluesky-timeline-depth depth))
+
+(defun bluesky--post-with-visual-depth (post depth)
+  "Return a copy of POST annotated for visual indentation at DEPTH."
+  (plist-put (copy-sequence post) :bluesky-visual-depth depth))
 
 (defun bluesky--post-with-context-parent (post parent-uri)
   "Return a copy of POST annotated with timeline context PARENT-URI."
@@ -1660,10 +1678,11 @@ in the loaded posts."
 
 (defun bluesky--arrange-post-tree (posts)
   "Return unique POSTS arranged so context descendants follow shown ancestors.
-The result is still a flat list of post views, but `:bluesky-timeline-depth' is
-recomputed from contextual parent links instead of preserved from the input.
-When `bluesky-combine-self-threads' is non-nil, a direct self-reply by the same
-author is kept at its parent's depth and marked `:bluesky-continuation'."
+The result is still a flat list of post views, with `:bluesky-timeline-depth'
+set to each post's logical reply depth and `:bluesky-visual-depth' set to its
+visual indentation depth.  When `bluesky-combine-self-threads' is non-nil, a
+confirmed direct self-reply by the same author keeps its parent's visual depth
+and is marked `:bluesky-continuation' while still advancing logical depth."
   (let ((post-table (make-hash-table :test #'equal))
         ordered roots)
     (dolist (post posts)
@@ -1685,15 +1704,18 @@ author is kept at its parent's depth and marked `:bluesky-continuation'."
       (let (result
             (rendered (make-hash-table :test #'equal)))
         (cl-labels ((emit
-                      (post depth &optional continuation)
-                      (let ((uri (bluesky--post-uri post)))
+                      (post depth &optional visual-depth continuation)
+                      (let ((uri (bluesky--post-uri post))
+                            (visual-depth (or visual-depth depth)))
                         (unless (and uri (gethash uri rendered))
                           (when uri
                             (puthash uri t rendered))
-                          (push (bluesky--post-with-timeline-depth
-                                 (bluesky-model-post-with-continuation
-                                  post continuation)
-                                 depth)
+                          (push (bluesky--post-with-visual-depth
+                                 (bluesky--post-with-timeline-depth
+                                  (bluesky-model-post-with-continuation
+                                   post continuation)
+                                  depth)
+                                 visual-depth)
                                 result)
                           (when uri
                             (let* ((kids (reverse (gethash uri children)))
@@ -1701,8 +1723,10 @@ author is kept at its parent's depth and marked `:bluesky-continuation'."
                                     (and bluesky-combine-self-threads
                                          (cl-find-if
                                           (lambda (child)
-                                            (bluesky-model-same-author-p
-                                             post child))
+                                            (and (bluesky--post-direct-reply-to-p
+                                                  child post)
+                                                 (bluesky-model-same-author-p
+                                                  post child)))
                                           kids)))
                                    (other-kids
                                     (if self-kid
@@ -1710,15 +1734,20 @@ author is kept at its parent's depth and marked `:bluesky-continuation'."
                                                    :test #'eq :count 1)
                                       kids)))
                               (when self-kid
-                                (emit self-kid depth
+                                (emit self-kid
+                                      (1+ depth)
+                                      visual-depth
                                       (null (bluesky-model-post-quote-posts
                                              post))))
                               (dolist (child other-kids)
-                                (emit child (1+ depth) nil))))))))
+                                (emit child
+                                      (1+ depth)
+                                      (1+ visual-depth)
+                                      nil))))))))
           (dolist (root (nreverse roots))
-            (emit root 0 nil))
+            (emit root 0 0 nil))
           (dolist (post ordered)
-            (emit post 0 nil)))
+            (emit post 0 0 nil)))
         (nreverse result)))))
 
 (defun bluesky--clear-new-post-markers (posts)
@@ -2221,7 +2250,8 @@ the next selected-post highlight should not move point."
           (bluesky-ui-post host
                            (plist-get item :post)
                            (plist-get item :id)
-                           (plist-get item :depth)))
+                           (or (plist-get item :visual-depth)
+                               (plist-get item :depth))))
         (lambda (item) (plist-get item :id)))
      (unless loading
        (vui-text empty-message :face 'bluesky-muted)))
@@ -2497,7 +2527,8 @@ mirror `bluesky--render-paged-feed'."
             (bluesky-ui-post host
                              (plist-get item :post)
                              (plist-get item :id)
-                             (plist-get item :depth)))
+                             (or (plist-get item :visual-depth)
+                                 (plist-get item :depth))))
           (lambda (item) (plist-get item :id)))
        (unless loading
          (vui-text "No thread posts loaded." :face 'bluesky-muted))))))

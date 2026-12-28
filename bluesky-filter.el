@@ -1909,7 +1909,8 @@ Returns a `futur' that settles once re-evaluation and any backfill complete."
               (bluesky-ui-post host
                                (plist-get item :post)
                                (plist-get item :id)
-                               (plist-get item :depth)))
+                               (or (plist-get item :visual-depth)
+                                   (plist-get item :depth))))
             (lambda (item) (plist-get item :id)))
          (unless loading
            (vui-text "No matching posts loaded." :face 'bluesky-muted)))

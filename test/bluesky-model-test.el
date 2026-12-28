@@ -299,11 +299,14 @@
                                  (list :post p2-branch))))
          (bluesky-combine-self-threads t)
          (items (bluesky-model-flatten-thread thread)))
-    ;; Primary self-reply follows immediately at depth 0 as a continuation;
-    ;; other replies and branching self-replies are indented at depth 1.
+    ;; Primary self-reply follows immediately at visual depth 0 as a
+    ;; continuation while preserving logical depth 1; other replies and
+    ;; branching self-replies are indented at visual depth 1.
     (should (equal (mapcar (lambda (it) (plist-get (plist-get it :post) :uri)) items)
                    '("at://ada/1" "at://ada/2" "at://bob/1" "at://ada/2b")))
     (should (equal (mapcar (lambda (it) (plist-get it :depth)) items)
+                   '(0 1 1 1)))
+    (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) items)
                    '(0 0 1 1)))
     (should (equal (mapcar (lambda (it)
                              (bluesky-model-post-continuation-p

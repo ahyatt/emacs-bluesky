@@ -334,35 +334,44 @@ indented reply."
   "Return non-nil when POST is a same-author continuation of the previous post."
   (plist-get post :bluesky-continuation))
 
-(defun bluesky-model-flatten-posts (posts &optional depth render parent-id seen)
+(defun bluesky-model-flatten-posts
+    (posts &optional depth render parent-id seen visual-depth)
   "Return a flat list of navigable POSTS.
-DEPTH is the visual nesting depth for POSTS.
+DEPTH is the logical reply-tree depth for POSTS.
 RENDER is non-nil when POSTS should be rendered as top-level list entries.
 PARENT-ID identifies the parent navigation item.
-SEEN tracks generated item identifiers."
+SEEN tracks generated item identifiers.
+VISUAL-DEPTH is the visual indentation depth (defaults to DEPTH)."
   (let ((depth (or depth 0))
+        (visual-depth (or visual-depth depth 0))
         (seen (or seen (make-hash-table :test 'equal)))
         items)
     (dolist (post posts (nreverse items))
       (let ((id (bluesky-model--unique-item-id
                  (bluesky-model-item-id post parent-id)
                  seen)))
-        (push (list :id id :post post :depth depth :render render) items)
+        (push (list :id id :post post :depth depth
+                    :visual-depth visual-depth :render render)
+              items)
         (dolist (quote (bluesky-model-flatten-posts
                         (bluesky-model-post-quote-posts post)
                         (1+ depth)
                         nil
                         id
-                        seen))
+                        seen
+                        (1+ visual-depth)))
           (push quote items))))))
 
-(defun bluesky-model-flatten-thread (thread &optional depth seen continuation)
+(defun bluesky-model-flatten-thread
+    (thread &optional depth seen continuation visual-depth)
   "Return a flat, depth-first list of posts from THREAD.
 THREAD is an `app.bsky.feed.defs#threadViewPost' shape.
-DEPTH is the visual nesting depth for THREAD.
+DEPTH is the logical reply-tree depth for THREAD.
 SEEN tracks generated item identifiers.
-CONTINUATION non-nil marks THREAD's post as a same-author continuation."
+CONTINUATION non-nil marks THREAD's post as a same-author continuation.
+VISUAL-DEPTH is the visual indentation depth (defaults to DEPTH)."
   (let* ((depth (or depth 0))
+         (visual-depth (or visual-depth depth))
          (seen (or seen (make-hash-table :test 'equal)))
          (post (plist-get thread :post))
          (replies (append (plist-get thread :replies) nil))
@@ -382,15 +391,17 @@ CONTINUATION non-nil marks THREAD's post as a same-author continuation."
                            (bluesky-model-post-with-continuation post t)
                          post)))
         (dolist (item (bluesky-model-flatten-posts
-                       (list annotated) depth t nil seen))
+                       (list annotated) depth t nil seen visual-depth))
           (push item items))))
     (when self-reply
       (dolist (child (bluesky-model-flatten-thread
-                      self-reply depth seen
-                      (null (bluesky-model-post-quote-posts post))))
+                      self-reply (1+ depth) seen
+                      (null (bluesky-model-post-quote-posts post))
+                      visual-depth))
         (push child items)))
     (dolist (reply other-replies)
-      (dolist (child (bluesky-model-flatten-thread reply (1+ depth) seen nil))
+      (dolist (child (bluesky-model-flatten-thread
+                      reply (1+ depth) seen nil (1+ visual-depth)))
         (push child items)))
     (nreverse items)))
 
@@ -418,7 +429,7 @@ CONTINUATION non-nil marks THREAD's post as a same-author continuation."
                                 (bluesky-model-post-with-continuation post t)
                               post)))
             (dolist (item (bluesky-model-flatten-posts
-                           (list annotated) 0 t nil seen))
+                           (list annotated) 0 t nil seen 0))
               (push item items))
             (setq prev-post post)))))
     (let* ((root-post (plist-get thread :post))
@@ -427,7 +438,7 @@ CONTINUATION non-nil marks THREAD's post as a same-author continuation."
                            (bluesky-model-same-author-p prev-post root-post)
                            (null (bluesky-model-post-quote-posts prev-post)))))
       (append (nreverse items)
-              (bluesky-model-flatten-thread thread nil seen root-cont)))))
+              (bluesky-model-flatten-thread thread 0 seen root-cont 0)))))
 
 (provide 'bluesky-model)
 

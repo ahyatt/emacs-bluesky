@@ -1097,7 +1097,6 @@ When OMIT-SEPARATOR is non-nil, do not draw the leading post separator."
          (continuation (and (not bluesky-ui--quoted-post)
                             (bluesky-model-post-continuation-p post)))
          (repost-by (and (not bluesky-ui--quoted-post)
-                         (not continuation)
                          (plist-get post :bluesky-repost-by)))
          (post-prefix (or bluesky-ui--line-prefix
                           (bluesky-ui--thread-prefix depth))))
