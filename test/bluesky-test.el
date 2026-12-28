@@ -1432,14 +1432,15 @@
       (vui-render
        (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
                  (lambda (item)
-                   (vui-vstack
-                    (bluesky-ui-notification "host"
-                                             (plist-get item :notification)
-                                             (plist-get item :id))
-                    (when-let* ((post (plist-get item :post)))
-                      (bluesky-ui-post "host" post (plist-get item :id) nil t))))
+                   (let ((notification (plist-get item :notification))
+                         (item-id (plist-get item :id)))
+                     (if-let* ((post (plist-get item :post)))
+                         (vui-fragment
+                          (bluesky-ui-notification "host" notification item-id)
+                          (bluesky-ui-post "host" post item-id nil t))
+                       (bluesky-ui-notification "host" notification item-id))))
                  (lambda (item) (plist-get item :id))
-                 :spacing 1)
+                 :spacing 0)
        (current-buffer))
       (setq-local bluesky-feed-root
                   (vui-instance--create
@@ -1565,6 +1566,69 @@
         (setq-local bluesky-feed-session
                     (list :did "did:plc:user" :handle "user.test"))
         (should-error (bluesky-edit-post) :type 'user-error)))))
+
+(ert-deftest bluesky-highlight-covers-full-post-block-without-gaps ()
+  (let* ((post1 (list :uri "at://did/post/1"
+                      :cid "cid-1"
+                      :author (list :did "did:1"
+                                    :handle "one.test"
+                                    :displayName "One")
+                      :record (list :text "First post\n\nSecond paragraph"
+                                    :createdAt "2026-05-20T00:00:00Z")
+                      :replyCount 0 :repostCount 0 :quoteCount 0 :likeCount 0))
+         (quote-rec (list :$type "app.bsky.embed.record#viewRecord"
+                          :uri "at://did/post/q1"
+                          :cid "cid-q1"
+                          :author (list :did "did:q"
+                                        :handle "quoted.test"
+                                        :displayName "Quoted")
+                          :value (list :text "Quoted text"
+                                       :createdAt "2026-05-20T00:00:00Z")))
+         (post2 (list :uri "at://did/post/2"
+                      :cid "cid-2"
+                      :author (list :did "did:2"
+                                    :handle "two.test"
+                                    :displayName "Two")
+                      :record (list :text "Second post"
+                                    :createdAt "2026-05-20T00:00:00Z")
+                      :embed (list :$type "app.bsky.embed.record#view"
+                                   :record quote-rec)))
+         (quote-id (bluesky-model-quoted-post-item-id
+                    "p2" (bluesky-model-record-view-as-post quote-rec))))
+    (with-temp-buffer
+      (bluesky-mode)
+      (vui-render
+       (vui-list (list (list :id "p1" :post post1 :depth 0)
+                       (list :id "p2" :post post2 :depth 0))
+                 (lambda (item)
+                   (bluesky-ui-post nil
+                                    (plist-get item :post)
+                                    (plist-get item :id)
+                                    (plist-get item :depth)))
+                 (lambda (item) (plist-get item :id))
+                 :spacing 0)
+       (current-buffer))
+      ;; Highlighting a regular post produces a single overlay covering every
+      ;; line including its trailing newline, leaving the inter-post blank
+      ;; line unhighlighted.
+      (bluesky--highlight-selected "p1")
+      (should (= (length bluesky-current-post-overlay) 1))
+      (let ((ov (car bluesky-current-post-overlay)))
+        (should (= (overlay-start ov) (point-min)))
+        (should (= (char-before (overlay-end ov)) ?\n))
+        (should (= (char-after (overlay-end ov)) ?\n))
+        (should-not (get-text-property (overlay-end ov) 'bluesky-item-id)))
+      ;; Highlighting a newly loaded parent post and selecting its quoted post
+      ;; at EOF each produce a single contiguous overlay ending with a newline.
+      (bluesky--highlight-new-posts '("p2"))
+      (should (= (length bluesky-new-post-overlays) 1))
+      (let ((new-ov (car bluesky-new-post-overlays)))
+        (should (= (char-before (overlay-end new-ov)) ?\n)))
+      (bluesky--highlight-selected quote-id)
+      (should (= (length bluesky-current-post-overlay) 1))
+      (let ((quote-ov (car bluesky-current-post-overlay)))
+        (should (= (overlay-end quote-ov) (point-max)))
+        (should (= (char-before (overlay-end quote-ov)) ?\n))))))
 
 (provide 'bluesky-test)
 

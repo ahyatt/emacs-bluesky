@@ -454,6 +454,84 @@
       (should-not (string-match-p "Matched: Emacs" quoted-text))
       (should (string-match-p "\\`Quoted post\nAuthor" quoted-text)))))
 
+(ert-deftest bluesky-ui-post-marks-entire-block-contiguously ()
+  (let ((post (append
+               (bluesky-ui-test--post
+                "at://did/post/1"
+                "First line\n\nSecond line")
+               (list :author (list :did "did:plc:author"
+                                   :handle "author.test"
+                                   :displayName "Author"
+                                   :viewer (list :following "at://did/follow/1"))
+                     :labels (vector (list :val "nsfw"))
+                     :replyCount 1 :repostCount 2 :quoteCount 3 :likeCount 4))))
+    (with-temp-buffer
+      (vui-render (bluesky-ui-post nil post "item-1") (current-buffer))
+      (should (> (point-max) (point-min)))
+      (should (= (char-before (point-max)) ?\n))
+      (should (null (next-single-property-change
+                     (point-min) 'bluesky-item-id)))
+      (should (equal (get-text-property (point-min) 'bluesky-item-id)
+                     "item-1")))))
+
+(ert-deftest bluesky-ui-quoted-post-keeps-contiguous-ranges-and-line-prefix ()
+  (let* ((quote (bluesky-ui-test--record-view
+                 "at://did/quote/post"
+                 "quoted body"))
+         (post (append
+                (bluesky-ui-test--post "at://did/root/post" "parent body")
+                (list :embed (list :$type "app.bsky.embed.record#view"
+                                   :record quote))))
+         (quote-id (bluesky-model-quoted-post-item-id
+                    "parent" (bluesky-model-record-view-as-post quote))))
+    (with-temp-buffer
+      (vui-render (bluesky-ui-post nil post "parent") (current-buffer))
+      (should (= (char-before (point-max)) ?\n))
+      (let* ((quote-start (next-single-property-change
+                           (point-min) 'bluesky-item-id)))
+        (should quote-start)
+        (should (equal (get-text-property (point-min) 'bluesky-item-id)
+                       "parent"))
+        (should (= (char-before quote-start) ?\n))
+        (should (equal (get-text-property quote-start 'bluesky-item-id)
+                       quote-id))
+        (should (null (next-single-property-change
+                       quote-start 'bluesky-item-id)))
+        ;; Blank lines inside the quoted post keep the quote line-prefix.
+        (goto-char quote-start)
+        (search-forward "quoted body\n")
+        (should (= (char-after (point)) ?\n))
+        (should (string-match-p "| " (get-text-property (point) 'line-prefix)))))))
+
+(ert-deftest bluesky-ui-post-with-blocked-quote-ends-with-item-newline ()
+  (let ((post (append
+               (bluesky-ui-test--post "at://did/root/post" "parent body")
+               (list :embed (list :$type "app.bsky.embed.record#view"
+                                  :record (list :$type "app.bsky.embed.record#viewBlocked"))))))
+    (with-temp-buffer
+      (vui-render (bluesky-ui-post nil post "parent") (current-buffer))
+      (should (string-match-p "\\[blocked quoted record\\]\n\\'" (buffer-string)))
+      (should (null (next-single-property-change
+                     (point-min) 'bluesky-item-id)))
+      (should (equal (get-text-property (point-min) 'bluesky-item-id)
+                     "parent")))))
+
+(ert-deftest bluesky-ui-notification-marks-entire-block-contiguously ()
+  (let ((notification
+         (list :uri "at://did/notif/1"
+               :author (list :handle "liker.test" :displayName "Liker")
+               :reason "like"
+               :indexedAt "2026-05-20T00:00:00Z"
+               :isRead :json-false)))
+    (with-temp-buffer
+      (vui-render (bluesky-ui-notification nil notification "notif-1")
+                  (current-buffer))
+      (should (= (char-before (point-max)) ?\n))
+      (should (null (next-single-property-change
+                     (point-min) 'bluesky-item-id)))
+      (should (equal (get-text-property (point-min) 'bluesky-item-id)
+                     "notif-1")))))
+
 (provide 'bluesky-ui-test)
 
 ;;; bluesky-ui-test.el ends here
