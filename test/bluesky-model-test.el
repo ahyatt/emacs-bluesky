@@ -281,6 +281,36 @@
                            items)
                    '("at://did/root/post" "at://did/child/post")))))
 
+(ert-deftest bluesky-model-flatten-thread-combines-self-replies ()
+  (let* ((ada (list :did "did:plc:ada" :handle "ada.dev"))
+         (bob (list :did "did:plc:bob" :handle "bob.dev"))
+         (p1 (list :uri "at://ada/1" :cid "c1" :author ada
+                   :record (list :text "1/2")))
+         (p2 (list :uri "at://ada/2" :cid "c2" :author ada
+                   :record (list :text "2/2")))
+         (p2-branch (list :uri "at://ada/2b" :cid "c2b" :author ada
+                          :record (list :text "branch")))
+         (bob-reply (list :uri "at://bob/1" :cid "cb1" :author bob
+                          :record (list :text "reply")))
+         (thread (list :post p1
+                       :replies (vector
+                                 (list :post bob-reply)
+                                 (list :post p2)
+                                 (list :post p2-branch))))
+         (bluesky-combine-self-threads t)
+         (items (bluesky-model-flatten-thread thread)))
+    ;; Primary self-reply follows immediately at depth 0 as a continuation;
+    ;; other replies and branching self-replies are indented at depth 1.
+    (should (equal (mapcar (lambda (it) (plist-get (plist-get it :post) :uri)) items)
+                   '("at://ada/1" "at://ada/2" "at://bob/1" "at://ada/2b")))
+    (should (equal (mapcar (lambda (it) (plist-get it :depth)) items)
+                   '(0 0 1 1)))
+    (should (equal (mapcar (lambda (it)
+                             (bluesky-model-post-continuation-p
+                              (plist-get it :post)))
+                           items)
+                   '(nil t nil nil)))))
+
 (provide 'bluesky-model-test)
 
 ;;; bluesky-model-test.el ends here

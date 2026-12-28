@@ -764,7 +764,8 @@ PRESERVE-POINT non-nil means do not move point to ITEM-ID."
                       overlay))
                   bounds-list))
     (unless preserve-point
-      (goto-char (caar bounds-list)))))
+      (goto-char (caar bounds-list))
+      (skip-chars-forward "\n" (cdar bounds-list)))))
 
 (defun bluesky--clear-new-post-overlays ()
   "Delete overlays highlighting newly loaded posts."
@@ -1204,7 +1205,7 @@ Return a list of display updates shaped as (ITEM-ID OLD-STATS NEW-STATS)."
                         (start (match-beginning 0)))
                     (replace-match "" t t)
                     (goto-char start)
-                    (insert (apply #'propertize new-stats props)))))
+                    (insert (bluesky-ui--propertize-stats new-stats props)))))
             (set-marker end nil)))))))
 
 (defun bluesky--apply-post-action-display-updates (updates)
@@ -1551,9 +1552,24 @@ POST, when present, is used to build a friendlier buffer name."
       (widget-button-press (point))
     (bluesky-open-thread)))
 
+(defun bluesky--entry-repost-by (entry)
+  "Return the reposter author view for feed ENTRY, if it is a repost."
+  (let ((reason (plist-get entry :reason)))
+    (when (equal (plist-get reason :$type) "app.bsky.feed.defs#reasonRepost")
+      (plist-get reason :by))))
+
+(defun bluesky--post-with-repost-by (post reposter)
+  "Return POST annotated with REPOSTER when non-nil."
+  (if (and post reposter)
+      (plist-put (copy-sequence post) :bluesky-repost-by reposter)
+    post))
+
 (defun bluesky--feed-response-posts (response)
   "Return post views from a feed RESPONSE."
-  (mapcar (lambda (entry) (plist-get entry :post))
+  (mapcar (lambda (entry)
+            (bluesky--post-with-repost-by
+             (plist-get entry :post)
+             (bluesky--entry-repost-by entry)))
           (append (plist-get response :feed) nil)))
 
 (defun bluesky--feed-post-depth (post)
@@ -1645,7 +1661,9 @@ in the loaded posts."
 (defun bluesky--arrange-post-tree (posts)
   "Return unique POSTS arranged so context descendants follow shown ancestors.
 The result is still a flat list of post views, but `:bluesky-timeline-depth' is
-recomputed from contextual parent links instead of preserved from the input."
+recomputed from contextual parent links instead of preserved from the input.
+When `bluesky-combine-self-threads' is non-nil, a direct self-reply by the same
+author is kept at its parent's depth and marked `:bluesky-continuation'."
   (let ((post-table (make-hash-table :test #'equal))
         ordered roots)
     (dolist (post posts)
@@ -1667,20 +1685,40 @@ recomputed from contextual parent links instead of preserved from the input."
       (let (result
             (rendered (make-hash-table :test #'equal)))
         (cl-labels ((emit
-                      (post depth)
+                      (post depth &optional continuation)
                       (let ((uri (bluesky--post-uri post)))
                         (unless (and uri (gethash uri rendered))
                           (when uri
                             (puthash uri t rendered))
-                          (push (bluesky--post-with-timeline-depth post depth)
+                          (push (bluesky--post-with-timeline-depth
+                                 (bluesky-model-post-with-continuation
+                                  post continuation)
+                                 depth)
                                 result)
                           (when uri
-                            (dolist (child (reverse (gethash uri children)))
-                              (emit child (1+ depth))))))))
+                            (let* ((kids (reverse (gethash uri children)))
+                                   (self-kid
+                                    (and bluesky-combine-self-threads
+                                         (cl-find-if
+                                          (lambda (child)
+                                            (bluesky-model-same-author-p
+                                             post child))
+                                          kids)))
+                                   (other-kids
+                                    (if self-kid
+                                        (cl-remove self-kid kids
+                                                   :test #'eq :count 1)
+                                      kids)))
+                              (when self-kid
+                                (emit self-kid depth
+                                      (null (bluesky-model-post-quote-posts
+                                             post))))
+                              (dolist (child other-kids)
+                                (emit child (1+ depth) nil))))))))
           (dolist (root (nreverse roots))
-            (emit root 0))
+            (emit root 0 nil))
           (dolist (post ordered)
-            (emit post 0)))
+            (emit post 0 nil)))
         (nreverse result)))))
 
 (defun bluesky--clear-new-post-markers (posts)
@@ -1743,13 +1781,23 @@ No posts are marked new when OLD-POSTS is nil, which covers initial loads."
 
 (defun bluesky--timeline-entry-context-posts (entry)
   "Return renderable posts for timeline ENTRY with reply context."
-  (let* ((post (plist-get entry :post))
+  (let* ((repost-by (bluesky--entry-repost-by entry))
+         (post (bluesky--post-with-repost-by (plist-get entry :post) repost-by))
          (reply (plist-get entry :reply))
          (root (plist-get reply :root))
          (parent (plist-get reply :parent))
          (thread-context (plist-get entry :bluesky-thread-context-posts))
-         (context-posts (or thread-context
-                            (delq nil (list root parent post)))))
+         (context-posts
+          (if thread-context
+              (if repost-by
+                  (let ((target-uri (bluesky--post-uri post)))
+                    (mapcar (lambda (candidate)
+                              (if (equal (bluesky--post-uri candidate) target-uri)
+                                  (bluesky--post-with-repost-by candidate repost-by)
+                                candidate))
+                            thread-context))
+                thread-context)
+            (delq nil (list root parent post)))))
     (if (or reply thread-context)
         (bluesky--context-chain-posts context-posts)
       (list post))))
@@ -1768,7 +1816,9 @@ Reply entries are handled according to `bluesky-timeline-reply-display'."
       (dolist (entry (append (plist-get response :feed) nil)
                      (bluesky--arrange-post-tree additions))
         (unless (seen-entry-p entry)
-          (let ((entry-post (plist-get entry :post)))
+          (let ((entry-post (bluesky--post-with-repost-by
+                             (plist-get entry :post)
+                             (bluesky--entry-repost-by entry))))
             (pcase bluesky-timeline-reply-display
               ('hide
                (unless (bluesky--timeline-entry-reply-p entry)
@@ -2165,14 +2215,14 @@ the next selected-post highlight should not move point."
    (when loading
      (vui-text "Loading..." :face 'bluesky-muted))
    (if items
-       (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
-                 (lambda (item)
-                   (bluesky-ui-post host
-                                    (plist-get item :post)
-                                    (plist-get item :id)
-                                    (plist-get item :depth)))
-                 (lambda (item) (plist-get item :id))
-                 :spacing 0)
+       (bluesky-ui-item-list
+        (seq-filter (lambda (item) (plist-get item :render)) items)
+        (lambda (item)
+          (bluesky-ui-post host
+                           (plist-get item :post)
+                           (plist-get item :id)
+                           (plist-get item :depth)))
+        (lambda (item) (plist-get item :id)))
      (unless loading
        (vui-text empty-message :face 'bluesky-muted)))
    (when cursor
@@ -2247,17 +2297,17 @@ mirror `bluesky--render-paged-feed'."
    (when loading
      (vui-text "Loading..." :face 'bluesky-muted))
    (if items
-       (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
-                 (lambda (item)
-                   (let ((notification (plist-get item :notification))
-                         (item-id (plist-get item :id)))
-                     (if-let* ((post (plist-get item :post)))
-                         (vui-fragment
-                          (bluesky-ui-notification host notification item-id)
-                          (bluesky-ui-post host post item-id nil t))
-                       (bluesky-ui-notification host notification item-id))))
-                 (lambda (item) (plist-get item :id))
-                 :spacing 0)
+       (bluesky-ui-item-list
+        (seq-filter (lambda (item) (plist-get item :render)) items)
+        (lambda (item)
+          (let ((notification (plist-get item :notification))
+                (item-id (plist-get item :id)))
+            (if-let* ((post (plist-get item :post)))
+                (vui-fragment
+                 (bluesky-ui-notification host notification item-id)
+                 (bluesky-ui-post host post item-id nil t))
+              (bluesky-ui-notification host notification item-id))))
+        (lambda (item) (plist-get item :id)))
      (unless loading
        (vui-text empty-message :face 'bluesky-muted)))
    (when cursor
@@ -2441,14 +2491,14 @@ mirror `bluesky--render-paged-feed'."
      (when loading
        (vui-text "Loading..." :face 'bluesky-muted))
      (if items
-         (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
-                   (lambda (item)
-                     (bluesky-ui-post host
-                                      (plist-get item :post)
-                                      (plist-get item :id)
-                                      (plist-get item :depth)))
-                   (lambda (item) (plist-get item :id))
-                   :spacing 0)
+         (bluesky-ui-item-list
+          (seq-filter (lambda (item) (plist-get item :render)) items)
+          (lambda (item)
+            (bluesky-ui-post host
+                             (plist-get item :post)
+                             (plist-get item :id)
+                             (plist-get item :depth)))
+          (lambda (item) (plist-get item :id)))
        (unless loading
          (vui-text "No thread posts loaded." :face 'bluesky-muted))))))
 

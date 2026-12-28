@@ -1903,14 +1903,14 @@ Returns a `futur' that settles once re-evaluation and any backfill complete."
        (when (and loading (null items) (null status-message))
          (vui-text "Loading..." :face 'bluesky-muted))
        (if items
-           (vui-list (seq-filter (lambda (item) (plist-get item :render)) items)
-                     (lambda (item)
-                       (bluesky-ui-post host
-                                        (plist-get item :post)
-                                        (plist-get item :id)
-                                        (plist-get item :depth)))
-                     (lambda (item) (plist-get item :id))
-                     :spacing 0)
+           (bluesky-ui-item-list
+            (seq-filter (lambda (item) (plist-get item :render)) items)
+            (lambda (item)
+              (bluesky-ui-post host
+                               (plist-get item :post)
+                               (plist-get item :id)
+                               (plist-get item :depth)))
+            (lambda (item) (plist-get item :id)))
          (unless loading
            (vui-text "No matching posts loaded." :face 'bluesky-muted)))
        (cond

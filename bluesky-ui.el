@@ -30,6 +30,7 @@
 (require 'plz)
 (require 'seq)
 (require 'subr-x)
+(require 'url-parse)
 (require 'url-util)
 (require 'vui)
 
@@ -58,6 +59,10 @@ Images are loaded asynchronously through `bluesky-ui--image-queue'."
   "Maximum number of image downloads to start per second."
   :type 'number)
 
+(defcustom bluesky-ui-use-unicode t
+  "Whether to use Unicode symbols in Bluesky buffers when displayable."
+  :type 'boolean)
+
 (defvar-local bluesky-ui-after-rerender-hook nil
   "Hook run after `bluesky-ui' rerenders a buffer for async media.")
 
@@ -65,40 +70,88 @@ Images are loaded asynchronously through `bluesky-ui--image-queue'."
   "Thumbnail height limit used by the most recent render, in pixels.")
 
 (defface bluesky-author-name
-  '((t :inherit (bold font-lock-keyword-face)))
+  '((t :inherit bold))
   "Face for author names in Bluesky.")
 
 (defface bluesky-author-handle
-  '((t :inherit shadow))
+  '((t :inherit shadow :height 0.92))
   "Face for author handles in Bluesky.")
 
 (defface bluesky-author-attribute
-  '((t :inherit font-lock-comment-face))
+  '((((type graphic) (background dark))
+     :background "#2a303c" :foreground "#9aa5b8" :height 0.84)
+    (((type graphic) (background light))
+     :background "#eef2f6" :foreground "#57606a" :height 0.84)
+    (t :inherit shadow))
   "Face for author attributes in Bluesky.")
 
+(defface bluesky-repost-header
+  '((t :inherit (italic shadow) :height 0.86))
+  "Face for repost attribution lines in Bluesky.")
+
 (defface bluesky-label
-  '((t :inherit warning))
+  '((t :inherit warning :height 0.88))
   "Face for labels and content warnings in Bluesky.")
 
 (defface bluesky-time
-  '((t :inherit shadow))
+  '((t :inherit shadow :height 0.92))
   "Face for time in Bluesky UI.")
 
 (defface bluesky-post-separator
-  '((t :inherit shadow))
+  '((((type graphic) (background dark))
+     :foreground "#2f3542" :background "#2f3542" :height 10 :extend t)
+    (((type graphic) (background light))
+     :foreground "#e5e7eb" :background "#e5e7eb" :height 10 :extend t)
+    (t :inherit shadow))
   "Face for separators between Bluesky posts.")
 
+(defface bluesky-reply-separator
+  '((((type graphic) (background dark))
+     :strike-through "#2f3542" :height 0.4)
+    (((type graphic) (background light))
+     :strike-through "#e5e7eb" :height 0.4)
+    (t :inherit shadow))
+  "Face for subtle separators before indented Bluesky replies.")
+
 (defface bluesky-post-stats
-  '((t :inherit shadow))
+  '((t :inherit shadow :height 0.88))
   "Face for Bluesky post engagement counts.")
 
+(defface bluesky-post-stats-active
+  '((((class color) (background dark))
+     :foreground "#bf616a" :weight semi-bold :height 0.88)
+    (((class color) (background light))
+     :foreground "#cf222e" :weight semi-bold :height 0.88)
+    (t :inherit (bold shadow)))
+  "Face for active viewer engagement states such as liked or reposted.")
+
+(defface bluesky-thread-bar
+  '((((type graphic) (background dark))
+     :background "#3b4252")
+    (((type graphic) (background light))
+     :background "#d1d5db")
+    (t :inherit shadow))
+  "Face for vertical reply-thread guide bars.")
+
 (defface bluesky-quote-label
-  '((t :inherit (bold shadow)))
+  '((t :inherit (bold shadow) :height 0.84))
   "Face for quoted-post labels.")
 
 (defface bluesky-quote-bar
-  '((t :inherit shadow))
+  '((((type graphic) (background dark))
+     :background "#5e81ac")
+    (((type graphic) (background light))
+     :background "#94a3b8")
+    (t :inherit shadow))
   "Face for the vertical quote indentation marker.")
+
+(defface bluesky-quote
+  '((((type graphic) (background dark))
+     :background "#222631" :extend t)
+    (((type graphic) (background light))
+     :background "#f6f8fa" :extend t)
+    (t :inherit default))
+  "Background face for quoted Bluesky posts.")
 
 (defface bluesky-mention
   '((t :inherit link))
@@ -112,16 +165,36 @@ Images are loaded asynchronously through `bluesky-ui--image-queue'."
   '((t :inherit link))
   "Face for links in Bluesky.")
 
+(defface bluesky-external-bar
+  '((((type graphic) (background dark))
+     :background "#4c566a")
+    (((type graphic) (background light))
+     :background "#cbd5e1")
+    (t :inherit shadow))
+  "Face for the vertical accent bar on external link previews.")
+
+(defface bluesky-external-card
+  '((((type graphic) (background dark))
+     :background "#20242e" :extend t)
+    (((type graphic) (background light))
+     :background "#f8fafc" :extend t)
+    (t :inherit default))
+  "Background face for external link preview cards.")
+
+(defface bluesky-external-domain
+  '((t :inherit shadow :height 0.84))
+  "Face for external website domains.")
+
 (defface bluesky-external-title
-  '((t :inherit bold))
+  '((t :inherit bold :height 0.96))
   "Face for external website titles.")
 
 (defface bluesky-external-description
-  '((t :inherit default))
+  '((t :inherit shadow :height 0.9))
   "Face for external website descriptions.")
 
 (defface bluesky-media
-  '((t :inherit font-lock-doc-face))
+  '((t :inherit font-lock-doc-face :height 0.9))
   "Face for media metadata.")
 
 (defface bluesky-image-placeholder
@@ -147,6 +220,9 @@ Images are loaded asynchronously through `bluesky-ui--image-queue'."
 (defvar bluesky-ui--quoted-post nil
   "Non-nil while rendering a quoted post.")
 
+(defvar bluesky-ui--base-face nil
+  "Background face merged beneath text nodes in the current render scope.")
+
 (defvar bluesky-ui--image-cache (make-hash-table :test 'equal)
   "Image cache keyed by URL.
 Values are plists with :status, :image, :url, :buffers, and :error.")
@@ -157,23 +233,78 @@ Values are plists with :status, :image, :url, :buffers, and :error.")
 (defvar bluesky-ui--image-timer nil
   "Timer used to drain `bluesky-ui--image-queue'.")
 
+(defun bluesky-ui--graphic-p ()
+  "Return non-nil when rendering for a graphical display."
+  (display-graphic-p))
+
+(defun bluesky-ui--unicode-p (char)
+  "Return non-nil when Unicode CHAR should be used on the current display."
+  (and bluesky-ui-use-unicode (char-displayable-p char)))
+
+(defun bluesky-ui--header-separator ()
+  "Return the delimiter between author metadata fields."
+  (if (bluesky-ui--unicode-p ?·) " · " " | "))
+
+(defun bluesky-ui--stats-separator ()
+  "Return the delimiter between engagement stats fields."
+  (if (bluesky-ui--unicode-p ?·) "  ·  " "  |  "))
+
+(defun bluesky-ui--merge-face (face base-face)
+  "Return FACE with BASE-FACE merged underneath it."
+  (cond
+   ((null base-face) face)
+   ((null face) base-face)
+   ((and (listp face) (not (keywordp (car face))))
+    (append face (list base-face)))
+   (t (list face base-face))))
+
+(defun bluesky-ui--plist-replace-face (props face)
+  "Return a copy of PROPS with `:face' set to FACE."
+  (let (result replaced)
+    (while props
+      (let ((k (pop props))
+            (v (pop props)))
+        (if (eq k :face)
+            (progn
+              (setq result (nconc result (list :face face)))
+              (setq replaced t))
+          (setq result (nconc result (list k v))))))
+    (unless replaced
+      (setq result (nconc result (list :face face))))
+    result))
+
 (defun bluesky-ui--text (content &rest props)
   "Return a VUI text node for CONTENT with PROPS.
 When `bluesky-ui--item-id' is non-nil, mark the text as belonging to
 that navigable item."
-  (apply #'vui-text content
-         (append props
-                 (when bluesky-ui--line-prefix
-                   (list 'line-prefix bluesky-ui--line-prefix
-                         'wrap-prefix bluesky-ui--line-prefix))
-                 (when bluesky-ui--thread-depth
-                   (list 'bluesky-thread-depth
-                         bluesky-ui--thread-depth))
-                 (when bluesky-ui--thread-block-id
-                   (list 'bluesky-thread-block-id
-                         bluesky-ui--thread-block-id))
-                 (when bluesky-ui--item-id
-                   (list 'bluesky-item-id bluesky-ui--item-id)))))
+  (let ((effective-props
+         (if bluesky-ui--base-face
+             (bluesky-ui--plist-replace-face
+              props
+              (bluesky-ui--merge-face (plist-get props :face)
+                                      bluesky-ui--base-face))
+           props)))
+    (apply #'vui-text content
+           (append effective-props
+                   (when bluesky-ui--line-prefix
+                     (list 'line-prefix bluesky-ui--line-prefix
+                           'wrap-prefix bluesky-ui--line-prefix))
+                   (when bluesky-ui--thread-depth
+                     (list 'bluesky-thread-depth
+                           bluesky-ui--thread-depth))
+                   (when bluesky-ui--thread-block-id
+                     (list 'bluesky-thread-block-id
+                           bluesky-ui--thread-block-id))
+                   (when bluesky-ui--item-id
+                     (list 'bluesky-item-id bluesky-ui--item-id))))))
+
+(defun bluesky-ui--chrome-text (content &rest props)
+  "Return a non-navigable chrome text node for CONTENT with PROPS.
+Carries active thread-folding and prefix properties without
+`bluesky-item-id', so separators sit outside post highlight blocks."
+  (let ((bluesky-ui--item-id nil)
+        (bluesky-ui--base-face nil))
+    (apply #'bluesky-ui--text content props)))
 
 (defun bluesky-ui--space (&optional width)
   "Return an item-scoped space node of WIDTH spaces (default 1)."
@@ -182,6 +313,58 @@ that navigable item."
 (defun bluesky-ui--newline ()
   "Return an item-scoped newline node."
   (bluesky-ui--text "\n"))
+
+(defun bluesky-ui--pad (height)
+  "Return an item-scoped vertical padding newline of HEIGHT on graphical frames."
+  (when (bluesky-ui--graphic-p)
+    (bluesky-ui--text "\n" :face (list :height height))))
+
+(defun bluesky-ui--chrome-pad (height)
+  "Return a non-item vertical spacer of HEIGHT on graphical frames."
+  (when (bluesky-ui--graphic-p)
+    (bluesky-ui--chrome-text "\n" :face (list :height height))))
+
+(defun bluesky-ui--pixel-bar (left-px bar-px right-px bar-face)
+  "Return a graphical prefix with LEFT-PX, BAR-PX of BAR-FACE, and RIGHT-PX."
+  (concat
+   (if (> left-px 0)
+       (propertize " " 'display `(space :width (,left-px)))
+     "")
+   (propertize " " 'display `(space :width (,bar-px)) 'face bar-face)
+   (if (> right-px 0)
+       (propertize " " 'display `(space :width (,right-px)))
+     "")))
+
+(defun bluesky-ui--thread-prefix (depth)
+  "Return the line/wrap prefix for a thread reply at DEPTH."
+  (when (and depth (> depth 0))
+    (if (bluesky-ui--graphic-p)
+        (apply #'concat
+               (make-list depth
+                          (bluesky-ui--pixel-bar 10 2 10 'bluesky-thread-bar)))
+      (let ((bar (propertize (if (bluesky-ui--unicode-p ?│) "│ " "| ")
+                             'face 'bluesky-thread-bar)))
+        (apply #'concat (make-list depth (concat "  " bar)))))))
+
+(defun bluesky-ui--quote-prefix (depth)
+  "Return the line/wrap prefix for a quoted post at thread DEPTH."
+  (let ((thread-prefix (or (bluesky-ui--thread-prefix depth) "")))
+    (if (bluesky-ui--graphic-p)
+        (concat thread-prefix
+                (bluesky-ui--pixel-bar 10 3 6 'bluesky-quote-bar))
+      (concat thread-prefix
+              "  "
+              (propertize (if (bluesky-ui--unicode-p ?│) "│ " "| ")
+                          'face 'bluesky-quote-bar)))))
+
+(defun bluesky-ui--external-prefix (base-prefix)
+  "Return the line/wrap prefix for an external link card under BASE-PREFIX."
+  (let ((base (or base-prefix "")))
+    (if (bluesky-ui--graphic-p)
+        (concat base (bluesky-ui--pixel-bar 2 2 8 'bluesky-external-bar))
+      (concat base
+              (propertize (if (bluesky-ui--unicode-p ?│) "│ " "| ")
+                          'face 'bluesky-external-bar)))))
 
 (defun bluesky-ui-relative-time (timestr)
   "Transform TIMESTR to a relative time string for showing users.
@@ -218,6 +401,18 @@ TIMESTR is a string such as 2024-11-29T22:31:30.465Z."
 (defun bluesky-ui--fragment (&rest children)
   "Return a VUI fragment with nil CHILDREN removed."
   (apply #'vui-fragment (apply #'bluesky-ui--nodes children)))
+
+(defun bluesky-ui-item-list (items render-fn key-fn)
+  "Render ITEMS with RENDER-FN and KEY-FN into a keyed VUI fragment.
+Unlike `vui-list', no unpropertized blank lines are injected between items,
+keeping vertical thread guides and self-thread continuations seamless."
+  (let (children)
+    (dolist (item items)
+      (when-let* ((vnode (funcall render-fn item)))
+        (when (and key-fn (vui-vnode-p vnode))
+          (setf (vui-vnode-key vnode) (funcall key-fn item)))
+        (push vnode children)))
+    (apply #'vui-fragment (nreverse children))))
 
 (defun bluesky-ui--non-empty-node-p (node)
   "Return non-nil when VUI NODE renders visible content."
@@ -419,8 +614,44 @@ uniformly across every line of a post."
      url url :max-width bluesky-image-max-width
      :max-height bluesky-ui--thumbnail-height)))
 
-(defun bluesky-ui-author (author)
-  "Return a VUI node for AUTHOR."
+(defun bluesky-ui--lines (&rest children)
+  "Stack non-empty CHILDREN onto separate lines with item-scoped newlines.
+Each child that does not already end with a newline receives one."
+  (let ((items (seq-filter #'bluesky-ui--non-empty-node-p
+                           (apply #'bluesky-ui--nodes children)))
+        result)
+    (dolist (item items)
+      (push item result)
+      (unless (bluesky-ui--node-ends-with-newline-p item)
+        (push (bluesky-ui--newline) result)))
+    (apply #'vui-fragment (nreverse result))))
+
+(defun bluesky-ui--section-gap (height)
+  "Return a subtle vertical section gap of HEIGHT in GUI or blank line in TTY."
+  (if (bluesky-ui--graphic-p)
+      (bluesky-ui--pad height)
+    (bluesky-ui--newline)))
+
+(defun bluesky-ui--avatar-gap ()
+  "Return horizontal spacing between an author avatar and display name."
+  (if (bluesky-ui--graphic-p)
+      (bluesky-ui--text " " 'display '(space :width (7)))
+    (bluesky-ui--space)))
+
+(defun bluesky-ui--avatar-node (url)
+  "Return a VUI node for an author avatar loaded from URL.
+Pending or failed avatars are omitted so they do not clutter the author line."
+  (when (and bluesky-ui-render-images url)
+    (let ((entry (bluesky-ui--enqueue-image url url)))
+      (when (eq (plist-get entry :status) 'ready)
+        (bluesky-ui--fragment
+         (bluesky-ui--image-node (plist-get entry :image)
+                                 :height '(1.2 . em)
+                                 :ascent 'center)
+         (bluesky-ui--avatar-gap))))))
+
+(defun bluesky-ui--author-attributes-node (author)
+  "Return a VUI node for AUTHOR's relationship badges, or nil."
   (let* ((viewer (plist-get author :viewer))
          (muted (and viewer (not (eq (plist-get viewer :muted) :json-false))
                      (plist-get viewer :muted)))
@@ -431,20 +662,38 @@ uniformly across every line of a post."
                       (when muted '("Muted"))
                       (when blocked '("Blocked"))
                       (when following '("Following")))))
-    (bluesky-ui--fragment
-     (bluesky-ui--image-by-url-node (plist-get author :avatar)
-                                    :width '(1 . ch) :height '(1 . ch)
-                                    :margin 2)
-     (bluesky-ui--text (or (plist-get author :displayName) (plist-get author :handle) "")
-                       :face 'bluesky-author-name)
-     (bluesky-ui--space)
-     (bluesky-ui--text (concat "@" (or (plist-get author :handle) ""))
-                       :face 'bluesky-author-handle)
-     (when attributes
-       (bluesky-ui--fragment
-        (bluesky-ui--space)
-        (bluesky-ui--text (format "[%s]" (string-join attributes ", "))
-                          :face 'bluesky-author-attribute))))))
+    (when attributes
+      (let ((label (string-join attributes ", ")))
+        (bluesky-ui--fragment
+         (bluesky-ui--space (if (bluesky-ui--graphic-p) 2 1))
+         (bluesky-ui--text (if (bluesky-ui--graphic-p)
+                               (format " %s " label)
+                             (format "[%s]" label))
+                           :face 'bluesky-author-attribute))))))
+
+(defun bluesky-ui-author (author &optional omit-attributes)
+  "Return a VUI node for AUTHOR.
+When OMIT-ATTRIBUTES is non-nil, omit relationship badges such as Following."
+  (bluesky-ui--fragment
+   (bluesky-ui--avatar-node (plist-get author :avatar))
+   (bluesky-ui--text (or (plist-get author :displayName) (plist-get author :handle) "")
+                     :face 'bluesky-author-name)
+   (bluesky-ui--space)
+   (bluesky-ui--text (concat "@" (or (plist-get author :handle) ""))
+                     :face 'bluesky-author-handle)
+   (unless omit-attributes
+     (bluesky-ui--author-attributes-node author))))
+
+(defun bluesky-ui--repost-header (reposter)
+  "Return a VUI node attributing a repost to REPOSTER."
+  (when reposter
+    (let ((name (or (plist-get reposter :displayName)
+                    (when-let* ((handle (plist-get reposter :handle)))
+                      (concat "@" handle))
+                    "someone"))
+          (icon (if (bluesky-ui--unicode-p ?↻) "↻ " "")))
+      (bluesky-ui--text (format "%sReposted by %s" icon name)
+                        :face 'bluesky-repost-header))))
 
 (defun bluesky-ui-byte-to-char-index (text byte-offset)
   "Convert UTF-8 BYTE-OFFSET into a zero-based character index in TEXT."
@@ -499,23 +748,46 @@ REF can be a URL or a blob reference.  AUTHOR-DID is the uploading DID."
        host author-did
        (plist-get (plist-get ref :ref) :$link)))))
 
+(defun bluesky-ui--external-domain (uri)
+  "Return a clean host name for external link URI, or nil."
+  (when (and (stringp uri) (not (string-empty-p uri)))
+    (when-let* ((host (url-host (url-generic-parse-url uri))))
+      (unless (string-empty-p host)
+        (string-remove-prefix "www." host)))))
+
 (defun bluesky-ui-external (host external author-did)
   "Return a VUI node for EXTERNAL on HOST.
 AUTHOR-DID is the DID of the post author."
   (let* ((thumb-url (bluesky-ui--image-url-for-reference
                      host (plist-get external :thumb) author-did))
+         (domain (bluesky-ui--external-domain (plist-get external :uri)))
+         (title (or (plist-get external :title) ""))
+         (description (or (plist-get external :description) ""))
+         (bluesky-ui--line-prefix
+          (bluesky-ui--external-prefix bluesky-ui--line-prefix))
+         (bluesky-ui--base-face
+          (if (bluesky-ui--graphic-p)
+              'bluesky-external-card
+            bluesky-ui--base-face))
          (thumb-node (bluesky-ui--thumbnail-node thumb-url)))
-    (bluesky-ui--fragment
+    (bluesky-ui--lines
+     (bluesky-ui--pad 0.25)
      thumb-node
      (when thumb-node
-       (bluesky-ui--space))
-     (bluesky-ui--text (or (plist-get external :title) "")
-                       :face 'bluesky-external-title
-                       'bluesky external)
-     (bluesky-ui--newline)
-     (bluesky-ui--text (or (plist-get external :description) "")
-                       :face 'bluesky-external-description
-                       'bluesky external))))
+       (bluesky-ui--pad 0.2))
+     (when domain
+       (bluesky-ui--text domain
+                         :face 'bluesky-external-domain
+                         'bluesky external))
+     (unless (string-empty-p title)
+       (bluesky-ui--text title
+                         :face 'bluesky-external-title
+                         'bluesky external))
+     (unless (string-empty-p description)
+       (bluesky-ui--text description
+                         :face 'bluesky-external-description
+                         'bluesky external))
+     (bluesky-ui--pad 0.25))))
 
 (defun bluesky-ui--aspect-ratio-text (aspect-ratio)
   "Return a readable string for ASPECT-RATIO."
@@ -523,7 +795,8 @@ AUTHOR-DID is the DID of the post author."
     (let ((width (plist-get aspect-ratio :width))
           (height (plist-get aspect-ratio :height)))
       (when (and width height)
-        (format "%sx%s" width height)))))
+        (format (if (bluesky-ui--unicode-p ?×) "%s×%s" "%sx%s")
+                width height)))))
 
 (defun bluesky-ui--json-truthy-p (value)
   "Return non-nil when VALUE represents true in Bluesky JSON data."
@@ -532,11 +805,13 @@ AUTHOR-DID is the DID of the post author."
 (defun bluesky-ui--viewer-state-text (viewer)
   "Return readable action state text for VIEWER."
   (let ((states (delq nil
-                      (list (when (plist-get viewer :like) "liked")
-                            (when (plist-get viewer :repost) "reposted")
+                      (list (when (plist-get viewer :like)
+                              (if (bluesky-ui--unicode-p ?♥) "♥ liked" "liked"))
+                            (when (plist-get viewer :repost)
+                              (if (bluesky-ui--unicode-p ?↻) "↻ reposted" "reposted"))
                             (when (bluesky-ui--json-truthy-p
                                    (plist-get viewer :bookmarked))
-                              "bookmarked")))))
+                              (if (bluesky-ui--unicode-p ?★) "★ bookmarked" "bookmarked"))))))
     (when states
       (string-join states ", "))))
 
@@ -568,28 +843,60 @@ AUTHOR-DID is the DID of the post author."
          (flags (bluesky-ui--viewer-flags (plist-get post :viewer)))
          (all (append label-texts flags)))
     (when all
-      (bluesky-ui--fragment
-       (bluesky-ui--text (format "[%s]" (string-join all ", "))
-                         :face 'bluesky-label)
-       (bluesky-ui--newline)))))
+      (bluesky-ui--text (format "[%s]" (string-join all ", "))
+                        :face 'bluesky-label))))
 
 (defun bluesky-ui--count-label (count singular &optional plural)
   "Return COUNT followed by SINGULAR or PLURAL."
   (format "%d %s" count (if (= count 1) singular (or plural (concat singular "s")))))
 
+(defun bluesky-ui--stats-counts-text (post)
+  "Return the engagement counts string for POST without viewer state."
+  (string-join
+   (list
+    (bluesky-ui--count-label (or (plist-get post :replyCount) 0) "reply" "replies")
+    (bluesky-ui--count-label (or (plist-get post :repostCount) 0) "repost")
+    (bluesky-ui--count-label (or (plist-get post :quoteCount) 0) "quote")
+    (bluesky-ui--count-label (or (plist-get post :likeCount) 0) "like"))
+   (bluesky-ui--stats-separator)))
+
 (defun bluesky-ui--stats-text (post)
   "Return a compact, readable stats string for POST."
-  (let ((stats (string-join
-                (list
-                 (bluesky-ui--count-label (or (plist-get post :replyCount) 0) "reply" "replies")
-                 (bluesky-ui--count-label (or (plist-get post :repostCount) 0) "repost")
-                 (bluesky-ui--count-label (or (plist-get post :quoteCount) 0) "quote")
-                 (bluesky-ui--count-label (or (plist-get post :likeCount) 0) "like"))
-                "  |  "))
+  (let ((counts (bluesky-ui--stats-counts-text post))
         (viewer (bluesky-ui--viewer-state-text (plist-get post :viewer))))
     (if viewer
-        (concat stats "  |  " viewer)
-      stats)))
+        (concat counts (bluesky-ui--stats-separator) viewer)
+      counts)))
+
+(defun bluesky-ui--stats-node (post)
+  "Return a VUI node for POST's engagement stats."
+  (let ((counts (bluesky-ui--stats-counts-text post))
+        (viewer (bluesky-ui--viewer-state-text (plist-get post :viewer))))
+    (if viewer
+        (bluesky-ui--fragment
+         (bluesky-ui--text (concat counts (bluesky-ui--stats-separator))
+                           :face 'bluesky-post-stats)
+         (bluesky-ui--text viewer :face 'bluesky-post-stats-active))
+      (bluesky-ui--text counts :face 'bluesky-post-stats))))
+
+(defun bluesky-ui--propertize-stats (stats-text props)
+  "Return STATS-TEXT propertized with PROPS and active viewer-state styling."
+  (let* ((sep (bluesky-ui--stats-separator))
+         (parts (split-string stats-text (regexp-quote sep)))
+         (styled (apply #'propertize stats-text props)))
+    (when (> (length parts) 4)
+      (let* ((prefix (concat (string-join (seq-take parts 4) sep) sep))
+             (orig-face (plist-get props 'face))
+             (base-face (when (and (listp orig-face)
+                                   (not (keywordp (car orig-face))))
+                          (car (last orig-face))))
+             (active-face (bluesky-ui--merge-face
+                           'bluesky-post-stats-active
+                           (unless (eq base-face 'bluesky-post-stats)
+                             base-face))))
+        (put-text-property (length prefix) (length styled)
+                           'face active-face styled)))
+    styled))
 
 (defun bluesky-ui--notification-reason-text (reason)
   "Return a readable notification phrase for REASON."
@@ -619,44 +926,52 @@ HOST is accepted for symmetry with post rendering and future media handling."
                    (plist-get notification :isRead)))
          (bluesky-ui--item-id (or item-id (plist-get notification :uri))))
     (bluesky-ui--fragment
-     (bluesky-ui--vstack
-      (bluesky-ui--separator)
+     (bluesky-ui--separator 0)
+     (bluesky-ui--lines
+      (bluesky-ui--pad 0.35)
       (bluesky-ui--fragment
-       (bluesky-ui-author author)
+       (bluesky-ui-author author t)
        (bluesky-ui--space)
        (bluesky-ui--text (bluesky-ui--notification-reason-text reason)
-                         :face 'bluesky-author-attribute)
-       (bluesky-ui--space)
-       (bluesky-ui--text "|" :face 'bluesky-time)
-       (bluesky-ui--space)
+                         :face 'bluesky-repost-header)
+       (bluesky-ui--text (bluesky-ui--header-separator) :face 'bluesky-time)
        (bluesky-ui--text (bluesky-ui-relative-time
                           (plist-get notification :indexedAt))
                          :face 'bluesky-time)
        (unless is-read
          (bluesky-ui--fragment
           (bluesky-ui--space)
-          (bluesky-ui--text "[unread]" :face 'bluesky-label)))))
-     (bluesky-ui--newline))))
+          (bluesky-ui--text "[unread]" :face 'bluesky-label))))
+      (bluesky-ui--pad 0.35)))))
 
-(defun bluesky-ui--separator (&optional _depth)
-  "Return a post separator."
-  (bluesky-ui--text "----------------------------------------------------------------"
-                    :face 'bluesky-post-separator))
+(defun bluesky-ui--separator (&optional depth)
+  "Return a non-navigable post separator for thread DEPTH."
+  (let ((depth (or depth 0)))
+    (if (bluesky-ui--graphic-p)
+        (if (= depth 0)
+            (let ((bluesky-ui--line-prefix nil))
+              (bluesky-ui--chrome-text "\n" :face 'bluesky-post-separator))
+          (bluesky-ui--chrome-text
+           (concat (propertize " " 'display '(space :align-to right)) "\n")
+           :face 'bluesky-reply-separator))
+      (let* ((ch (if (bluesky-ui--unicode-p ?─) ?─ ?-))
+             (width (max 16 (- 64 (* 4 depth)))))
+        (bluesky-ui--chrome-text
+         (concat (make-string width ch) "\n")
+         :face 'bluesky-post-separator)))))
 
 (defun bluesky-ui-video (video)
   "Return a VUI node for VIDEO embed view."
-  (let ((thumbnail (plist-get video :thumbnail))
-        (presentation (plist-get video :presentation))
-        (aspect (bluesky-ui--aspect-ratio-text
-                 (plist-get video :aspectRatio))))
-    (bluesky-ui--fragment
+  (let* ((thumbnail (plist-get video :thumbnail))
+         (presentation (plist-get video :presentation))
+         (aspect (bluesky-ui--aspect-ratio-text
+                  (plist-get video :aspectRatio)))
+         (label (if (bluesky-ui--unicode-p ?▶) "▶ Video" "[video]"))
+         (sep (if (bluesky-ui--unicode-p ?·) " · " " ")))
+    (bluesky-ui--lines
      (bluesky-ui--thumbnail-node thumbnail)
-     (bluesky-ui--newline)
      (bluesky-ui--text
-      (string-join (delq nil (list "[video]"
-                                    presentation
-                                    aspect))
-                   " ")
+      (string-join (delq nil (list label presentation aspect)) sep)
       :face 'bluesky-media
       'bluesky video))))
 
@@ -703,11 +1018,10 @@ HOST is accepted for symmetry with post rendering and future media handling."
 (defun bluesky-ui-quoted-post (host post depth)
   "Return a quoted POST from HOST with a visible indentation marker."
   (let* ((item-id (bluesky-model-quoted-post-item-id bluesky-ui--item-id post))
-         (bluesky-ui--line-prefix
-          (concat (make-string (* 2 (1+ depth)) ?\s)
-                  (propertize "| " 'face 'bluesky-quote-bar)))
+         (bluesky-ui--line-prefix (bluesky-ui--quote-prefix (or depth 0)))
+         (bluesky-ui--base-face (when (bluesky-ui--graphic-p) 'bluesky-quote))
          (bluesky-ui--quoted-post t))
-    (bluesky-ui-post host post item-id 0)))
+    (bluesky-ui-post host post item-id 0 t)))
 
 (defun bluesky-ui-embed-body (host embed author-did &optional depth)
   "Return VUI nodes for EMBED media from HOST.
@@ -761,10 +1075,10 @@ AUTHOR-DID is the DID of the author of the post."
 
 (defun bluesky-ui-record-text (record)
   "Return a VUI node for RECORD's text."
-  (bluesky-ui--fragment
-   (bluesky-ui-text-with-facets (or (plist-get record :text) "")
-                                (plist-get record :facets))
-   (bluesky-ui--newline)))
+  (let ((text (or (plist-get record :text) "")))
+    (unless (string-empty-p text)
+      (bluesky-ui--fragment
+       (bluesky-ui-text-with-facets text (plist-get record :facets))))))
 
 (defun bluesky-ui--unavailable-post-text (post)
   "Return display text for an unavailable POST view."
@@ -780,9 +1094,13 @@ When OMIT-SEPARATOR is non-nil, do not draw the leading post separator."
          (author (plist-get post :author))
          (author-did (plist-get author :did))
          (depth (or depth 0))
+         (continuation (and (not bluesky-ui--quoted-post)
+                            (bluesky-model-post-continuation-p post)))
+         (repost-by (and (not bluesky-ui--quoted-post)
+                         (not continuation)
+                         (plist-get post :bluesky-repost-by)))
          (post-prefix (or bluesky-ui--line-prefix
-                          (and (> depth 0)
-                               (make-string (* 2 depth) ?\s)))))
+                          (bluesky-ui--thread-prefix depth))))
     (let* ((post-item-id (or item-id (bluesky-model-post-id post)))
            (bluesky-ui--item-id post-item-id)
            (bluesky-ui--line-prefix post-prefix)
@@ -797,54 +1115,90 @@ When OMIT-SEPARATOR is non-nil, do not draw the leading post separator."
               (bluesky-ui--text
                filter-banner
                :face (or (plist-get post :bluesky-filter-banner-face)
-                         'bluesky-filter-banner)))))
+                         'bluesky-filter-banner))))
+           (separator-node
+            (cond
+             ((or omit-separator bluesky-ui--quoted-post) nil)
+             (continuation
+              (if (bluesky-ui--graphic-p)
+                  (bluesky-ui--chrome-pad 0.2)
+                (bluesky-ui--chrome-text "\n")))
+             (t (bluesky-ui--separator depth)))))
       (if (not record)
           (bluesky-ui--fragment
-           (bluesky-ui--vstack
-            (unless omit-separator (bluesky-ui--separator depth))
+           separator-node
+           (bluesky-ui--lines
+            (bluesky-ui--pad 0.35)
             filter-banner-node
             (when bluesky-ui--quoted-post
-              (bluesky-ui--fragment
-               (bluesky-ui--text "Quoted post" :face 'bluesky-quote-label)
-               (bluesky-ui--newline)))
-            (when author
+              (bluesky-ui--text "Quoted post" :face 'bluesky-quote-label))
+            (when bluesky-ui--quoted-post
+              (bluesky-ui--pad 0.2))
+            (when (and author (not continuation))
               (bluesky-ui-author author))
             (bluesky-ui--text (bluesky-ui--unavailable-post-text post)
-                              :face 'bluesky-author-attribute))
-           (bluesky-ui--newline))
+                              :face 'bluesky-author-attribute)
+            (bluesky-ui--pad 0.35)))
         (let* ((embed (or (plist-get post :embed)
                           (plist-get record :embed)))
+               (embed-body-node (bluesky-ui-embed-body host embed author-did depth))
                (embed-record-node (bluesky-ui-embed-record host embed depth))
-               (body-node
-                (bluesky-ui--fragment
-                 (bluesky-ui--vstack
-                  (unless omit-separator (bluesky-ui--separator depth))
-                  filter-banner-node
+               (labels-node (bluesky-ui-labels post))
+               (text-node (bluesky-ui-record-text record))
+               (repost-node (bluesky-ui--repost-header repost-by))
+               (header-node
+                (unless continuation
                   (bluesky-ui--fragment
-                   (when bluesky-ui--quoted-post
-                     (bluesky-ui--fragment
-                      (bluesky-ui--text "Quoted post" :face 'bluesky-quote-label)
-                      (bluesky-ui--newline)))
-                   (bluesky-ui-author author)
-                   (bluesky-ui--space)
-                   (bluesky-ui--text "|" :face 'bluesky-time)
-                   (bluesky-ui--space)
+                   (bluesky-ui-author author t)
+                   (bluesky-ui--text (bluesky-ui--header-separator)
+                                     :face 'bluesky-time)
                    (bluesky-ui--text (bluesky-ui-relative-time
                                       (plist-get record :createdAt))
-                                     :face 'bluesky-time))
-                  (bluesky-ui-labels post)
-                  (bluesky-ui-record-text record)
-                  (bluesky-ui-embed-body host embed author-did depth)
-                  (bluesky-ui--text (bluesky-ui--stats-text post)
-                                    :face 'bluesky-post-stats))
-                 (bluesky-ui--newline))))
+                                     :face 'bluesky-time)
+                   (bluesky-ui--author-attributes-node author))))
+               (body-node
+                (bluesky-ui--lines
+                 (bluesky-ui--pad (if continuation 0.25 0.35))
+                 filter-banner-node
+                 repost-node
+                 (when repost-node (bluesky-ui--pad 0.2))
+                 (when bluesky-ui--quoted-post
+                   (bluesky-ui--text "Quoted post" :face 'bluesky-quote-label))
+                 (when bluesky-ui--quoted-post
+                   (bluesky-ui--pad 0.2))
+                 header-node
+                 (when header-node (bluesky-ui--pad 0.3))
+                 labels-node
+                 (when labels-node (bluesky-ui--pad 0.2))
+                 text-node
+                 (when (and (bluesky-ui--non-empty-node-p text-node)
+                            (bluesky-ui--non-empty-node-p embed-body-node))
+                   (bluesky-ui--pad 0.3))
+                 embed-body-node
+                 (when (or (bluesky-ui--non-empty-node-p text-node)
+                           (bluesky-ui--non-empty-node-p embed-body-node))
+                   (bluesky-ui--section-gap 0.35))
+                 (bluesky-ui--stats-node post)
+                 (bluesky-ui--pad (if continuation 0.25 0.35)))))
           (if (bluesky-ui--non-empty-node-p embed-record-node)
-              (bluesky-ui--fragment
-               body-node
-               embed-record-node
-               (unless (bluesky-ui--node-ends-with-newline-p embed-record-node)
-                 (bluesky-ui--newline)))
-            body-node))))))
+              (if (bluesky-ui--node-ends-with-newline-p embed-record-node)
+                  ;; Embedded hydrated quoted post (its own navigable block).
+                  (bluesky-ui--fragment
+                   separator-node
+                   body-node
+                   (bluesky-ui--chrome-pad 0.2)
+                   embed-record-node
+                   (bluesky-ui--chrome-pad 0.25))
+                ;; Non-post quoted record placeholder belongs to parent item.
+                (bluesky-ui--fragment
+                 separator-node
+                 body-node
+                 (bluesky-ui--lines
+                  embed-record-node
+                  (bluesky-ui--pad 0.25))))
+            (bluesky-ui--fragment
+             separator-node
+             body-node)))))))
 
 (provide 'bluesky-ui)
 ;;; bluesky-ui.el ends here
