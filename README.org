@@ -158,12 +158,18 @@ capability.
 - =M-x bluesky-filter-apply= applies a saved filter or compiles a new rule spec
   directly on the current =bluesky-mode= buffer's source (home timeline,
   author feed, custom feed, or search).
-- In a filtered feed buffer (=bluesky-filter-mode=), press =F=
-  (=bluesky-filter-toggle-rejected=) to toggle showing filtered-out posts with
-  =[PASS]= / =[REJECTED]= banners in memory without re-fetching.
+- In a filtered feed buffer (=bluesky-filter-mode=):
+  - =F= (=bluesky-filter-toggle-rejected=) toggles showing filtered-out posts
+    with =[PASS]= / =[REJECTED]= banners in memory without re-fetching.
+  - =E= (=bluesky-filter-edit=) opens an edit buffer showing the current
+    description and rules so you can describe changes in natural language
+    (=C-c C-c= to compile and re-filter the feed in place, =C-c C-k= to
+    cancel).
+  - =S= (=bluesky-filter-save-current=) saves the active filter (including any
+    in-place edits) to =bluesky-filter-feeds= via Customize.
 - Standard =bluesky-mode= feed commands—including =g= (refresh), =l= or
   =[Load more]= (fetch more posts), =j=/=k=, =RET=, =o=, =L=, =R=, and =b=—work
-  in filtered feed buffers alongside =F= (=bluesky-filter-toggle-rejected=).
+  in filtered feed buffers alongside =F=, =E=, and =S=.
 
 In the rule review buffer (=*Bluesky Filter Review*=):
 

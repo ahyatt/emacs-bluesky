@@ -1,4 +1,4 @@
-;;; Bluesky-post.el --- Bluesky post composer -*- lexical-binding: t; -*-
+;;; bluesky-post.el --- Bluesky post composer -*- lexical-binding: t; -*-
 
 ;; Copyright (c) 2026  Andrew Hyatt <ahyatt@gmail.com>
 
@@ -139,8 +139,10 @@ italics, so those markers remain literal post text.")
 (defconst bluesky-post--edit-window-seconds 300
   "Bluesky edit window in seconds from `indexedAt' (5 minutes).")
 
-(defvar bluesky-post--edit-confirm-attempts 15
-  "Maximum `app.bsky.feed.getPosts' attempts to confirm an edit on AppView.")
+(defcustom bluesky-post-edit-confirm-attempts 15
+  "Maximum number of times to try to confirm the edit succeeded."
+  :type 'natnum
+  :group 'bluesky)
 
 (defvar bluesky-post--edit-confirm-interval 1.0
   "Delay in seconds between `app.bsky.feed.getPosts' edit confirmation checks.")
@@ -900,7 +902,7 @@ HOST and HANDLE identify the authenticated account.  ATTEMPT counts polling
 iterations starting at 1, up to MAX-ATTEMPTS spaced by INTERVAL seconds.
 Resolves to a plist with `:confirmed' (t or nil) and `:cid'."
   (let ((attempt (or attempt 1))
-        (max-attempts (max 1 (or max-attempts bluesky-post--edit-confirm-attempts)))
+        (max-attempts (max 1 (or max-attempts bluesky-post-edit-confirm-attempts)))
         (interval (or interval bluesky-post--edit-confirm-interval)))
     (futur-bind
      (bluesky-conn-get-posts host handle (list uri))
@@ -935,7 +937,7 @@ Resolves to a plist with `:confirmed' (t or nil) and `:cid'."
          (original-cid (plist-get post :cid))
          (host bluesky-post-host)
          (handle (plist-get bluesky-post-session :handle))
-         (max-attempts bluesky-post--edit-confirm-attempts)
+         (max-attempts bluesky-post-edit-confirm-attempts)
          (interval bluesky-post--edit-confirm-interval))
     (futur-bind
      (bluesky-conn-get-record host handle uri)
@@ -1141,7 +1143,7 @@ validated media plists in the same shape used by compose buffers."
       ;; Protect insertion before the context, but leave the reply body editable.
       (add-text-properties start (point)
                            '(read-only t front-sticky (read-only)
-                             rear-nonsticky (read-only)))
+                                       rear-nonsticky (read-only)))
       (setq bluesky-post-context-overlay (make-overlay start (point)))
       (overlay-put bluesky-post-context-overlay 'face 'bluesky-post-context))))
 

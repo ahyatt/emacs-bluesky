@@ -1387,6 +1387,421 @@
     (should (string-match-p "repost=yes" (bluesky-filter-post-state marked-reply)))
     (should (string-match-p "repost=no" (bluesky-filter-post-state marked-root)))))
 
+(ert-deftest bluesky-filter-in-place-spec-update-reevaluates-and-persists-for-refresh-and-extend ()
+  "Updating filter spec in place re-evaluates loaded posts and feeds g/l."
+  (bluesky-filter-test--with-temp-cache
+    (let* ((bluesky-filter-target-page-size 1)
+           (spec-v1 (bluesky-filter-validate-spec
+                     '(:description "Initial Emacs filter"
+                       :questions ((:name emacs :type bool :instructions "About Emacs?"
+                                    :true-description "Yes" :false-description "No"
+                                    :min-confidence 0.7)))))
+           (spec-v2 (bluesky-filter-validate-spec
+                     '(:description "Broader Lisp and Emacs filter"
+                       :questions ((:name lisp :type bool :instructions "About Lisp?"
+                                    :true-description "Yes" :false-description "No"
+                                    :min-confidence 0.6)))))
+           (provider-v1 (make-bluesky-filter-test-provider :caps '(decision)))
+           (provider-v2 (make-bluesky-filter-test-provider :caps '(decision)))
+           (post-a (bluesky-filter-test--make-post "at://a" :text "Post A Emacs"))
+           (post-b (bluesky-filter-test--make-post "at://b" :text "Post B Common Lisp"))
+           (fetch-calls nil)
+           root)
+      (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
+                 (lambda (_h _u _s spec &optional cursor prov _seen)
+                   (push (list :spec spec :cursor cursor :provider prov) fetch-calls)
+                   (futur-done
+                    (list :cursor (if cursor nil "cursor-2")
+                          :pages-scanned 1
+                          :evaluated
+                          (if cursor
+                              nil
+                            (list (cons post-a
+                                        '(:passed t :stage decision :reason nil
+                                          :summary "emacs=0.90" :scores ((emacs . 0.90))))
+                                  (cons post-b
+                                        '(:passed nil :stage decision :reason "emacs=0.20 (< 0.70)"
+                                          :summary "emacs=0.20" :scores ((emacs . 0.20))))))))))
+                ((symbol-function 'llm-decide-async)
+                 (lambda (_p _qs state ok-cb _err-cb)
+                   (let ((is-b (string-match-p "Common Lisp" state)))
+                     (funcall ok-cb
+                              (list (cons 'lisp
+                                          (make-llm-decision-bool
+                                           :confidence (if is-b 0.95 0.15))))))))
+                ((symbol-function 'pop-to-buffer) #'ignore))
+        (unwind-protect
+            (progn
+              (setq root (bluesky-filter-open-spec
+                          "Emacs Feed"
+                          '(:type timeline)
+                          spec-v1
+                          "bsky.social"
+                          '(:handle "me.test")
+                          provider-v1))
+              (with-current-buffer (vui-instance-buffer root)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                ;; Check keybindings and initial render
+                (should (eq (lookup-key bluesky-filter-mode-map (kbd "E"))
+                            #'bluesky-filter-edit))
+                (should (eq (lookup-key bluesky-filter-mode-map (kbd "S"))
+                            #'bluesky-filter-save-current))
+                (should (= (length fetch-calls) 1))
+                (let ((text (buffer-string)))
+                  (should (string-match-p "Edit filter" text))
+                  (should-not (string-match-p "Save filter" text))
+                  (should-not (string-match-p "(modified)" text))
+                  (should (string-match-p "Initial Emacs filter" text))
+                  (should (string-match-p "Post A Emacs" text))
+                  (should-not (string-match-p "Post B Common Lisp" text)))
+                ;; Apply updated spec in place: re-evaluates loaded posts without re-fetching
+                (futur-blocking-wait-to-get-result
+                 (bluesky-filter--apply-spec-in-buffer
+                  (current-buffer) spec-v2 provider-v2 "broadened to Lisp"))
+                (vui-flush-sync)
+                (should (= (length fetch-calls) 1))
+                (should (equal (plist-get bluesky-filter--active-spec :description)
+                               "Broader Lisp and Emacs filter"))
+                (should (eq bluesky-filter--active-provider provider-v2))
+                (should (equal (plist-get (vui-instance-state root) :cursor) "cursor-2"))
+                (should (= (plist-get (vui-instance-state root) :pages-scanned) 1))
+                (let ((updated-text (buffer-string)))
+                  (should (string-match-p "Emacs Feed (modified)" updated-text))
+                  (should (string-match-p "Save filter" updated-text))
+                  (should (string-match-p "Broader Lisp and Emacs filter" updated-text))
+                  (should (string-match-p "Post B Common Lisp" updated-text))
+                  (should-not (string-match-p "Post A Emacs" updated-text)))
+                ;; Load more (l) uses the updated spec and provider
+                (bluesky-feed-extend)
+                (vui-flush-sync)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync)))
+                (should (= (length fetch-calls) 2))
+                (should (equal (plist-get (plist-get (car fetch-calls) :spec) :description)
+                               "Broader Lisp and Emacs filter"))
+                (should (eq (plist-get (car fetch-calls) :provider) provider-v2))
+                ;; Refresh (g) also uses the updated spec and provider
+                (bluesky-feed-refresh)
+                (vui-flush-sync)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync)))
+                (should (= (length fetch-calls) 3))
+                (should (equal (plist-get (plist-get (car fetch-calls) :spec) :description)
+                               "Broader Lisp and Emacs filter"))
+                (should (eq (plist-get (car fetch-calls) :provider) provider-v2))))
+          (when (and root (buffer-live-p (vui-instance-buffer root)))
+            (kill-buffer (vui-instance-buffer root))))))))
+
+(ert-deftest bluesky-filter-in-place-spec-update-empty-refetches-and-stale-guarded ()
+  "Empty buffer refetches on spec change; stale tokens are ignored; errors preserve spec."
+  (bluesky-filter-test--with-temp-cache
+    (let* ((spec-v1 (bluesky-filter-validate-spec '(:description "V1" :questions nil)))
+           (spec-v2 (bluesky-filter-validate-spec '(:description "V2" :questions nil)))
+           (spec-v3 (bluesky-filter-validate-spec '(:description "V3" :questions nil)))
+           (fetch-specs nil)
+           root)
+      (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
+                 (lambda (_h _u _s spec &optional _c _p _seen)
+                   (push (plist-get spec :description) fetch-specs)
+                   (futur-done (list :cursor nil :pages-scanned 1 :evaluated nil))))
+                ((symbol-function 'pop-to-buffer) #'ignore))
+        (unwind-protect
+            (progn
+              (setq root (bluesky-filter-open-spec
+                          "Empty Feed"
+                          '(:type timeline)
+                          spec-v1
+                          "bsky.social"
+                          '(:handle "me.test")))
+              (with-current-buffer (vui-instance-buffer root)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (should (equal fetch-specs '("V1")))
+                ;; Empty buffer triggers fresh fetch with V2
+                (bluesky-filter--apply-spec-in-buffer (current-buffer) spec-v2)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (should (equal fetch-specs '("V2" "V1")))
+                ;; Begin update, supersede it with a newer token, verify stale token ignored
+                (let ((tok1 (bluesky-filter--begin-spec-update
+                             (current-buffer) "First update..."))
+                      (tok2 (bluesky-filter--begin-spec-update
+                             (current-buffer) "Second update...")))
+                  (should (string-match-p "Second update\\.\\.\\." (buffer-string)))
+                  (bluesky-filter--apply-spec-in-buffer
+                   (current-buffer) spec-v3 nil nil tok1)
+                  (should (equal (plist-get bluesky-filter--active-spec :description) "V2"))
+                  ;; Stale failure ignored
+                  (bluesky-filter--fail-spec-update
+                   (current-buffer) tok1 '(error "stale failure"))
+                  (should-not (plist-get (vui-instance-state root) :error))
+                  ;; Active failure records error and clears loading/status while preserving V2
+                  (bluesky-filter--fail-spec-update
+                   (current-buffer) tok2 '(error "active failure"))
+                  (should-not (plist-get (vui-instance-state root) :loading))
+                  (should-not (plist-get (vui-instance-state root) :status-message))
+                  (should (string-match-p "active failure" (buffer-string)))
+                  (should (equal (plist-get bluesky-filter--active-spec :description) "V2")))))
+          (when (and root (buffer-live-p (vui-instance-buffer root)))
+            (kill-buffer (vui-instance-buffer root))))))))
+
+(ert-deftest bluesky-filter-save-current-updates-state-and-handles-overwrite ()
+  "`bluesky-filter-save-current' saves active spec, prompts on overwrite, and clears modified."
+  (bluesky-filter-test--with-temp-cache
+    ;; Outside bluesky-filter-mode signals user-error
+    (with-temp-buffer
+      (should-error (bluesky-filter-save-current) :type 'user-error))
+    (let* ((spec-v1 (bluesky-filter-validate-spec '(:description "V1" :questions nil)))
+           (spec-v2 (bluesky-filter-validate-spec '(:description "V2" :questions nil)))
+           (bluesky-filter-feeds (list (cons "Saved Feed" spec-v1)))
+           (saved-calls nil)
+           (prompted nil)
+           root)
+      (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
+                 (lambda (_h _u _s _spec &optional _c _p _seen)
+                   (futur-done (list :cursor nil :pages-scanned 1 :evaluated nil))))
+                ((symbol-function 'pop-to-buffer) #'ignore)
+                ((symbol-function 'bluesky-filter-save-feed)
+                 (lambda (name spec)
+                   (push (cons name spec) saved-calls)
+                   (bluesky-filter-validate-spec spec))))
+        (unwind-protect
+            (progn
+              (setq root (bluesky-filter-open-spec
+                          "Saved Feed"
+                          '(:type search :query "emacs")
+                          spec-v1
+                          "bsky.social"
+                          '(:handle "me.test")))
+              (with-current-buffer (vui-instance-buffer root)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync)))
+                (bluesky-filter--apply-spec-in-buffer (current-buffer) spec-v2)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (should (plist-get (vui-instance-state root) :spec-modified))
+                ;; Decline overwrite -> does not save or clear modified
+                (cl-letf (((symbol-function 'read-string)
+                           (lambda (&rest _) "Saved Feed"))
+                          ((symbol-function 'yes-or-no-p)
+                           (lambda (p) (setq prompted p) nil)))
+                  (bluesky-filter-save-current)
+                  (should (string-match-p "Overwrite existing saved filter" prompted))
+                  (should-not saved-calls)
+                  (should (plist-get (vui-instance-state root) :spec-modified)))
+                ;; Save under new name -> saves with :source, clears modified, renames buffer
+                (cl-letf (((symbol-function 'read-string)
+                           (lambda (&rest _) "Emacs Search V2")))
+                  (bluesky-filter-save-current)
+                  (should (= (length saved-calls) 1))
+                  (should (equal (caar saved-calls) "Emacs Search V2"))
+                  (should (equal (plist-get (cdar saved-calls) :source)
+                                 '(:type search :query "emacs")))
+                  (should-not (plist-get (vui-instance-state root) :spec-modified))
+                  (should (equal bluesky-filter--feed-name "Emacs Search V2"))
+                  (should (equal (buffer-name) "*Bluesky Filter: Emacs Search V2*"))
+                  (should-not (string-match-p "(modified)" (buffer-string)))
+                  (should-not (string-match-p "Save filter" (buffer-string))))))
+          (when (and root (buffer-live-p (vui-instance-buffer root)))
+            (kill-buffer (vui-instance-buffer root))))))))
+
+(ert-deftest bluesky-filter-in-place-spec-update-auto-backfills-when-below-target ()
+  "Editing a filter auto-scans more upstream pages when loaded matches fall below target."
+  (bluesky-filter-test--with-temp-cache
+    (let* ((bluesky-filter-target-page-size 3)
+           (spec-v1 (bluesky-filter-validate-spec
+                     '(:description "Broad"
+                       :questions ((:name broad :type bool :instructions "Broad?"
+                                    :true-description "Yes" :false-description "No"
+                                    :min-confidence 0.7)))))
+           (spec-v2 (bluesky-filter-validate-spec
+                     '(:description "Strict"
+                       :questions ((:name strict :type bool :instructions "Strict?"
+                                    :true-description "Yes" :false-description "No"
+                                    :min-confidence 0.7)))))
+           (prov (make-bluesky-filter-test-provider :caps '(decision)))
+           (p1 (bluesky-filter-test--make-post "at://p1" :text "No longer matches"))
+           (p2 (bluesky-filter-test--make-post "at://p2" :text "Backfilled match"))
+           (p3 (bluesky-filter-test--make-post "at://p3" :text "Backfilled reject"))
+           (fetch-calls nil)
+           root)
+      (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
+                 (lambda (_h _u _s spec &optional cursor _p seen)
+                   (push (list :desc (plist-get spec :description)
+                               :cursor cursor
+                               :seen seen
+                               :target bluesky-filter-target-page-size)
+                         fetch-calls)
+                   (if (null cursor)
+                       (futur-done
+                        (list :cursor "cursor-2"
+                              :pages-scanned 1
+                              :evaluated
+                              (list (cons p1 '(:passed t :stage decision :reason nil
+                                               :summary "broad=0.95"
+                                               :scores ((broad . 0.95)))))))
+                     (futur-done
+                      (list :cursor "cursor-3"
+                            :pages-scanned 2
+                            :evaluated
+                            (list (cons p2 '(:passed t :stage decision :reason nil
+                                             :summary "strict=0.92"
+                                             :scores ((strict . 0.92))))
+                                  (cons p3 '(:passed nil :stage decision
+                                             :reason "strict=0.10 (< 0.70)"
+                                             :summary "strict=0.10"
+                                             :scores ((strict . 0.10))))))))))
+                ((symbol-function 'llm-decide-async)
+                 (lambda (_p _qs _state ok-cb _err-cb)
+                   ;; Existing loaded post p1 fails the stricter rule
+                   (funcall ok-cb
+                            (list (cons 'strict
+                                        (make-llm-decision-bool :confidence 0.05))))))
+                ((symbol-function 'pop-to-buffer) #'ignore))
+        (unwind-protect
+            (progn
+              (setq root (bluesky-filter-open-spec
+                          "Backfill Feed"
+                          '(:type timeline)
+                          spec-v1
+                          "bsky.social"
+                          '(:handle "me.test")
+                          prov))
+              (with-current-buffer (vui-instance-buffer root)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (should (= (length fetch-calls) 1))
+                (should (string-match-p "No longer matches" (buffer-string)))
+                ;; Apply stricter spec: p1 fails (0 < 3), so it auto-backfills from cursor-2
+                (futur-blocking-wait-to-get-result
+                 (bluesky-filter--apply-spec-in-buffer (current-buffer) spec-v2 prov))
+                (vui-flush-sync)
+                (should (= (length fetch-calls) 2))
+                (let ((backfill (car fetch-calls)))
+                  (should (equal (plist-get backfill :desc) "Strict"))
+                  (should (equal (plist-get backfill :cursor) "cursor-2"))
+                  (should (equal (plist-get backfill :seen) '("at://p1")))
+                  (should (= (plist-get backfill :target) 3)))
+                (let ((st (vui-instance-state root))
+                      (text (buffer-string)))
+                  (should (equal (plist-get st :cursor) "cursor-3"))
+                  (should (= (plist-get st :pages-scanned) 3))
+                  (should (string-match-p "Backfilled match" text))
+                  (should-not (string-match-p "No longer matches" text))
+                  (should-not (string-match-p "Backfilled reject" text)))))
+          (when (and root (buffer-live-p (vui-instance-buffer root)))
+            (kill-buffer (vui-instance-buffer root))))))))
+
+(ert-deftest bluesky-filter-hit-rate-warnings-zero-and-low-match ()
+  "Zero-match and low-hit-rate diagnostics identify exhausted feeds and top rejecting rule."
+  (let* ((mk-pass (lambda (i)
+                    (cons (bluesky-filter-test--make-post (format "at://pass/%d" i))
+                          '(:passed t :stage decision :reason nil :summary "ok" :scores nil))))
+         (mk-fail (lambda (i reason)
+                    (cons (bluesky-filter-test--make-post (format "at://fail/%d" i))
+                          (list :passed nil :stage 'decision :reason reason
+                                :summary reason :scores nil))))
+         (all-rejected (list (funcall mk-fail 1 "lasting-content=0.02 (< 0.60)")
+                             (funcall mk-fail 2 "lasting-content=0.03 (< 0.60)")
+                             (funcall mk-fail 3 "lasting-content=0.01 (< 0.60); depth=0.5/4 (< 2)"))))
+    ;; Empty list -> no warning
+    (should-not (bluesky-filter--hit-rate-warning nil nil 1))
+    ;; Zero matches with exhausted cursor
+    (let ((w (bluesky-filter--hit-rate-warning all-rejected nil 1)))
+      (should (string-match-p "0 of 3 posts matched (0%)" w))
+      (should (string-match-p "upstream feed has no more posts" w))
+      (should (string-match-p "most rejections: lasting-content" w))
+      (should (string-match-p "press E\\|Press E" w)))
+    ;; Zero matches with remaining cursor
+    (let ((w (bluesky-filter--hit-rate-warning all-rejected "cur-2" 5)))
+      (should (string-match-p "0 of 3 posts matched (0% across 5 pages)" w))
+      (should (string-match-p "most rejections: lasting-content" w))
+      (should (string-match-p "l to scan older posts" w)))
+    ;; Low hit rate: 1 of 25 = 4.0% (< 5% default, >= 20 min posts)
+    (let* ((low-eval (cons (funcall mk-pass 1)
+                           (cl-loop for i from 1 to 24
+                                    collect (funcall mk-fail i "substance=0.5/4 (< 2)"))))
+           (w (bluesky-filter--hit-rate-warning low-eval "cur-2" 3)))
+      (should (string-match-p "low match rate — 1 of 25 posts matched (4\\.0%)" w))
+      (should (string-match-p "most rejections: substance" w))
+      ;; Disabling threshold suppresses low-hit-rate warning when >= 1 matches
+      (let ((bluesky-filter-low-hit-rate-threshold nil))
+        (should-not (bluesky-filter--hit-rate-warning low-eval "cur-2" 3)))
+      ;; Below min-posts suppresses non-zero low-hit-rate warning
+      (let ((bluesky-filter-low-hit-rate-min-posts 30))
+        (should-not (bluesky-filter--hit-rate-warning low-eval "cur-2" 3))))
+    ;; Healthy hit rate: 2 of 25 = 8.0% (>= 5%) -> no warning
+    (let ((ok-eval (append (list (funcall mk-pass 1) (funcall mk-pass 2))
+                           (cl-loop for i from 1 to 23
+                                    collect (funcall mk-fail i "substance=0.5/4 (< 2)")))))
+      (should-not (bluesky-filter--hit-rate-warning ok-eval "cur-2" 3))))
+  ;; Rendered UI displays warning banner when 0 posts match
+  (bluesky-filter-test--with-temp-cache
+    (let* ((spec (bluesky-filter-validate-spec '(:questions nil)))
+           (p1 (bluesky-filter-test--make-post "at://r1" :text "Transit delay alert"))
+           root)
+      (cl-letf (((symbol-function 'bluesky-filter-fetch-filtered-page)
+                 (lambda (_h _u _s _spec &optional _c _p _seen)
+                   (futur-done
+                    (list :cursor nil
+                          :pages-scanned 1
+                          :evaluated
+                          (list (cons p1 '(:passed nil :stage decision
+                                           :reason "lasting-content=0.02 (< 0.60)"
+                                           :summary "lasting-content=0.02"
+                                           :scores ((lasting-content . 0.02)))))))))
+                ((symbol-function 'pop-to-buffer) #'ignore))
+        (unwind-protect
+            (progn
+              (setq root (bluesky-filter-open-spec
+                          "Zero Match Feed"
+                          '(:type timeline)
+                          spec
+                          "bsky.social"
+                          '(:handle "me.test")))
+              (with-current-buffer (vui-instance-buffer root)
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (< (float-time) deadline)
+                              (plist-get (vui-instance-state root) :loading))
+                    (accept-process-output nil 0.01)
+                    (vui-flush-sync))
+                  (vui-flush-sync))
+                (let ((text (buffer-string)))
+                  (should (string-match-p "Warning: 0 of 1 post matched (0%)" text))
+                  (should (string-match-p "most rejections: lasting-content" text)))))
+          (when (and root (buffer-live-p (vui-instance-buffer root)))
+            (kill-buffer (vui-instance-buffer root))))))))
+
 (provide 'bluesky-filter-test)
 
 ;;; bluesky-filter-test.el ends here

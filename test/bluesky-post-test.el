@@ -405,7 +405,7 @@
                            :text "Original text"
                            :createdAt "2026-12-18T12:00:00Z"
                            :langs (vector "en")))
-         (bluesky-post--edit-confirm-attempts 3)
+         (bluesky-post-edit-confirm-attempts 3)
          (bluesky-post--edit-confirm-interval 0.01)
          put-args
          (poll-count 0))
@@ -453,7 +453,7 @@
 (ert-deftest bluesky-post-submit-edit-future-reports-unconfirmed-appview ()
   (let* ((post (bluesky-post-test--sample-post))
          (session (list :did "did:plc:user" :handle "user.test"))
-         (bluesky-post--edit-confirm-attempts 2)
+         (bluesky-post-edit-confirm-attempts 2)
          (bluesky-post--edit-confirm-interval 0.01)
          (poll-count 0))
     (cl-letf (((symbol-function 'bluesky-conn-get-record)
@@ -585,16 +585,16 @@
                     ((symbol-function 'bluesky-post--refresh-source-buffer)
                      (lambda (buffer)
                        (setq refreshed buffer))))
-            (with-current-buffer buf
-              (bluesky-post-mode)
-              (setq-local bluesky-post-host "bsky.social")
-              (setq-local bluesky-post-session session)
-              (setq-local bluesky-post-source-buffer src)
-              (setq-local bluesky-post-edit-post post)
-              (setq-local bluesky-post-edit-initial-text "Original text")
-              (insert "Updated text")
-              (bluesky-post-submit))
-            (accept-process-output nil 0.05)
+            (futur-blocking-wait-to-get-result
+             (with-current-buffer buf
+               (bluesky-post-mode)
+               (setq-local bluesky-post-host "bsky.social")
+               (setq-local bluesky-post-session session)
+               (setq-local bluesky-post-source-buffer src)
+               (setq-local bluesky-post-edit-post post)
+               (setq-local bluesky-post-edit-initial-text "Original text")
+               (insert "Updated text")
+               (bluesky-post-submit)))
             (should (stringp warned))
             (should (string-match-p "AppView" warned))
             (should (eq refreshed src))
