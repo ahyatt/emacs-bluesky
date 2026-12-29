@@ -273,6 +273,16 @@ Values are plists with :status, :image, :url, :buffers, and :error.")
       (setq result (nconc result (list :face face))))
     result))
 
+(defun bluesky-ui--plist-without (plist key)
+  "Return a copy of PLIST with KEY removed."
+  (let (result)
+    (while plist
+      (let ((k (pop plist))
+            (v (pop plist)))
+        (unless (eq k key)
+          (setq result (nconc result (list k v))))))
+    result))
+
 (defun bluesky-ui--text (content &rest props)
   "Return a VUI text node for CONTENT with PROPS.
 When `bluesky-ui--item-id' is non-nil, mark the text as belonging to
@@ -871,32 +881,76 @@ AUTHOR-DID is the DID of the post author."
 (defun bluesky-ui--stats-node (post)
   "Return a VUI node for POST's engagement stats."
   (let ((counts (bluesky-ui--stats-counts-text post))
-        (viewer (bluesky-ui--viewer-state-text (plist-get post :viewer))))
+        (viewer (bluesky-ui--viewer-state-text (plist-get post :viewer)))
+        (stats-props (append
+                      (when bluesky-ui--item-id
+                        (list 'bluesky-stats-item-id bluesky-ui--item-id))
+                      (when bluesky-ui--base-face
+                        (list 'bluesky-stats-base-face
+                              bluesky-ui--base-face)))))
     (if viewer
         (bluesky-ui--fragment
-         (bluesky-ui--text (concat counts (bluesky-ui--stats-separator))
-                           :face 'bluesky-post-stats)
-         (bluesky-ui--text viewer :face 'bluesky-post-stats-active))
-      (bluesky-ui--text counts :face 'bluesky-post-stats))))
+         (apply #'bluesky-ui--text
+                (concat counts (bluesky-ui--stats-separator))
+                :face 'bluesky-post-stats
+                stats-props)
+         (apply #'bluesky-ui--text
+                viewer
+                :face 'bluesky-post-stats-active
+                stats-props))
+      (apply #'bluesky-ui--text
+             counts
+             :face 'bluesky-post-stats
+             stats-props))))
 
-(defun bluesky-ui--propertize-stats (stats-text props)
-  "Return STATS-TEXT propertized with PROPS and active viewer-state styling."
-  (let* ((sep (bluesky-ui--stats-separator))
-         (parts (split-string stats-text (regexp-quote sep)))
-         (styled (apply #'propertize stats-text props)))
-    (when (> (length parts) 4)
-      (let* ((prefix (concat (string-join (seq-take parts 4) sep) sep))
-             (orig-face (plist-get props 'face))
-             (base-face (when (and (listp orig-face)
-                                   (not (keywordp (car orig-face))))
-                          (car (last orig-face))))
-             (active-face (bluesky-ui--merge-face
-                           'bluesky-post-stats-active
-                           (unless (eq base-face 'bluesky-post-stats)
-                             base-face))))
-        (put-text-property (length prefix) (length styled)
-                           'face active-face styled)))
-    styled))
+(defun bluesky-ui--stats-bounds (item-id)
+  "Return rendered stats (START . END) spans for ITEM-ID in reverse order."
+  (when item-id
+    (let ((pos (point-min))
+          ranges)
+      (while (< pos (point-max))
+        (let ((next (or (next-single-property-change
+                         pos 'bluesky-stats-item-id nil (point-max))
+                        (point-max))))
+          (when (equal (get-text-property pos 'bluesky-stats-item-id) item-id)
+            (push (cons pos next) ranges))
+          (setq pos next)))
+      ranges)))
+
+(defun bluesky-ui--format-stats-string (post props)
+  "Return a propertized stats string for POST preserving context PROPS."
+  (let* ((base-face (plist-get props 'bluesky-stats-base-face))
+         (clean-props (bluesky-ui--plist-without props 'face))
+         (counts-face (bluesky-ui--merge-face 'bluesky-post-stats base-face))
+         (active-face (bluesky-ui--merge-face 'bluesky-post-stats-active
+                                              base-face))
+         (counts (bluesky-ui--stats-counts-text post))
+         (viewer (bluesky-ui--viewer-state-text (plist-get post :viewer))))
+    (if viewer
+        (concat
+         (apply #'propertize
+                (concat counts (bluesky-ui--stats-separator))
+                'face counts-face
+                clean-props)
+         (apply #'propertize viewer 'face active-face clean-props))
+      (apply #'propertize counts 'face counts-face clean-props))))
+
+(defun bluesky-ui-update-post-stats (item-id post)
+  "Update the rendered engagement stats for ITEM-ID in place from POST.
+Return non-nil when at least one rendered stats span was updated."
+  (let ((ranges (bluesky-ui--stats-bounds item-id)))
+    (when ranges
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (dolist (bounds ranges)
+            (let* ((start (car bounds))
+                   (end (cdr bounds))
+                   (props (text-properties-at start))
+                   (replacement (bluesky-ui--format-stats-string post props)))
+              (goto-char start)
+              (insert replacement)
+              (delete-region (point) (+ (point) (- end start)))))))
+      t)))
 
 (defun bluesky-ui--notification-reason-text (reason)
   "Return a readable notification phrase for REASON."
@@ -1087,15 +1141,17 @@ AUTHOR-DID is the DID of the author of the post."
     ("app.bsky.feed.defs#notFoundPost" "[post not found]")
     (_ "[post unavailable]")))
 
-(defun bluesky-ui-post (host post &optional item-id depth omit-separator)
+(defun bluesky-ui-post
+    (host post &optional item-id depth omit-separator continuation)
   "Return a VUI node for POST from HOST.
-When OMIT-SEPARATOR is non-nil, do not draw the leading post separator."
+ITEM-ID identifies the navigable item, DEPTH is its visual indentation depth,
+OMIT-SEPARATOR suppresses the leading post separator, and CONTINUATION omits
+the repeated author header and heavy divider for a self-thread part."
   (let* ((record (plist-get post :record))
          (author (plist-get post :author))
          (author-did (plist-get author :did))
          (depth (or depth 0))
-         (continuation (and (not bluesky-ui--quoted-post)
-                            (bluesky-model-post-continuation-p post)))
+         (continuation (and (not bluesky-ui--quoted-post) continuation))
          (repost-by (and (not bluesky-ui--quoted-post)
                          (plist-get post :bluesky-repost-by)))
          (post-prefix (or bluesky-ui--line-prefix
@@ -1198,6 +1254,87 @@ When OMIT-SEPARATOR is non-nil, do not draw the leading post separator."
             (bluesky-ui--fragment
              separator-node
              body-node)))))))
+
+(defun bluesky-ui--layout-post-items (items)
+  "Compute visual indentation and continuation layout for rendered post ITEMS.
+Each element of ITEMS is a plist with `:id', `:post', `:depth' (logical reply
+depth), and optional `:reply-to-uri' (the confirmed direct reply parent URI).
+Returns a list of layout plists containing `:id', `:post', `:depth',
+`:visual-depth', and `:continuation' without mutating ITEMS."
+  (let (ancestors prev-entry result)
+    (dolist (item items (nreverse result))
+      (let* ((depth (or (plist-get item :depth) 0))
+             (post (plist-get item :post))
+             (reply-to-uri (plist-get item :reply-to-uri)))
+        (while (and ancestors
+                    (>= (plist-get (car ancestors) :depth) depth))
+          (pop ancestors))
+        (let* ((parent (car ancestors))
+               (can-combine
+                (and bluesky-combine-self-threads
+                     reply-to-uri
+                     (if parent
+                         (and (eq prev-entry parent)
+                              (equal reply-to-uri
+                                     (plist-get (plist-get parent :post) :uri))
+                              (bluesky-model-same-author-p
+                               (plist-get parent :post) post))
+                       (and prev-entry
+                            (= (plist-get prev-entry :depth) 0)
+                            (equal reply-to-uri
+                                   (plist-get (plist-get prev-entry :post) :uri))
+                            (bluesky-model-same-author-p
+                             (plist-get prev-entry :post) post)))))
+               (combine-base (when can-combine (or parent prev-entry)))
+               (visual-depth
+                (cond
+                 (can-combine (plist-get combine-base :visual-depth))
+                 (parent (1+ (plist-get parent :visual-depth)))
+                 (t depth)))
+               (continuation
+                (and can-combine
+                     (null (bluesky-model-post-quote-posts
+                            (plist-get combine-base :post)))))
+               (entry (list :id (plist-get item :id)
+                            :post post
+                            :depth depth
+                            :visual-depth visual-depth
+                            :continuation continuation)))
+          (push entry ancestors)
+          (setq prev-entry entry)
+          (push entry result))))))
+
+(defun bluesky-ui-post-list (host items)
+  "Render navigable post ITEMS from HOST as a VUI list node.
+Non-rendered items (such as embedded quotes tracked for navigation) are skipped
+automatically, and self-thread visual layout is computed in a single pass."
+  (let ((rendered (bluesky-ui--layout-post-items
+                   (seq-filter (lambda (item) (plist-get item :render))
+                               items))))
+    (bluesky-ui-item-list
+     rendered
+     (lambda (item)
+       (bluesky-ui-post host
+                        (plist-get item :post)
+                        (plist-get item :id)
+                        (plist-get item :visual-depth)
+                        nil
+                        (plist-get item :continuation)))
+     (lambda (item) (plist-get item :id)))))
+
+(defun bluesky-ui-notification-list (host items)
+  "Render navigable notification ITEMS from HOST as a VUI list node."
+  (bluesky-ui-item-list
+   (seq-filter (lambda (item) (plist-get item :render)) items)
+   (lambda (item)
+     (let ((notification (plist-get item :notification))
+           (item-id (plist-get item :id)))
+       (if-let* ((post (plist-get item :post)))
+           (vui-fragment
+            (bluesky-ui-notification host notification item-id)
+            (bluesky-ui-post host post item-id nil t))
+         (bluesky-ui-notification host notification item-id))))
+   (lambda (item) (plist-get item :id))))
 
 (provide 'bluesky-ui)
 ;;; bluesky-ui.el ends here

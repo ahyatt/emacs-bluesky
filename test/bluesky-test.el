@@ -385,6 +385,9 @@
 
 (ert-deftest bluesky-post-action-updates-rendered-stats-without-rerender ()
   (let* ((post (list :uri "at://did/post/1"
+                     :author (list :did "did:plc:ada" :handle "ada.dev")
+                     :record (list :text "hello"
+                                   :createdAt "2026-05-20T00:00:00Z")
                      :replyCount 0
                      :repostCount 0
                      :quoteCount 0
@@ -399,10 +402,8 @@
          set-state-called
          rerender-called)
     (with-temp-buffer
+      (vui-render (bluesky-ui-post nil post "item-1" 0 t) (current-buffer))
       (setq-local bluesky-feed-root root)
-      (insert (propertize old-stats
-                          'bluesky-item-id "item-1"
-                          'face 'bluesky-post-stats))
       (cl-letf (((symbol-function 'vui-set-state)
                  (lambda (&rest _args)
                    (setq set-state-called t)))
@@ -413,6 +414,7 @@
                  (list :uri "at://did/like/1")))
       (should-not set-state-called)
       (should-not rerender-called)
+      (goto-char (point-min))
       (should-not (search-forward old-stats nil t))
       (goto-char (point-min))
       (let ((expected (bluesky-ui--stats-text
@@ -1599,15 +1601,10 @@
     (with-temp-buffer
       (bluesky-mode)
       (vui-render
-       (bluesky-ui-item-list
-        (list (list :id "p1" :post post1 :depth 0)
-              (list :id "p2" :post post2 :depth 0))
-        (lambda (item)
-          (bluesky-ui-post nil
-                           (plist-get item :post)
-                           (plist-get item :id)
-                           (plist-get item :depth)))
-        (lambda (item) (plist-get item :id)))
+       (bluesky-ui-post-list
+        nil
+        (list (list :id "p1" :post post1 :depth 0 :render t)
+              (list :id "p2" :post post2 :depth 0 :render t)))
        (current-buffer))
       ;; Highlighting a regular post produces a single overlay covering every
       ;; line including its trailing newline, leaving the separator outside.
@@ -1648,24 +1645,28 @@
                        "at://ada/1")))
     (let* ((bluesky-combine-self-threads t)
            (arranged (bluesky--arrange-post-tree
-                      (list p1 carol-reply p2 p3 bob-reply))))
+                      (list p1 carol-reply p2 p3 bob-reply)))
+           (laid-out (bluesky-ui--layout-post-items
+                      (bluesky--flatten-feed-posts arranged))))
       (should (equal (mapcar #'bluesky--post-uri arranged)
                      '("at://ada/1" "at://ada/2" "at://ada/3"
                        "at://bob/1" "at://carol/1")))
       (should (equal (mapcar #'bluesky--feed-post-depth arranged)
                      '(0 1 2 3 1)))
-      (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged)
+      (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
                      '(0 0 0 1 1)))
-      (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+      (should (equal (mapcar (lambda (it) (plist-get it :continuation)) laid-out)
                      '(nil t t nil nil))))
     (let* ((bluesky-combine-self-threads nil)
            (arranged (bluesky--arrange-post-tree
-                      (list p1 p2 p3 bob-reply))))
+                      (list p1 p2 p3 bob-reply)))
+           (laid-out (bluesky-ui--layout-post-items
+                      (bluesky--flatten-feed-posts arranged))))
       (should (equal (mapcar #'bluesky--feed-post-depth arranged)
                      '(0 1 2 3)))
-      (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged)
+      (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
                      '(0 1 2 3)))
-      (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+      (should (equal (mapcar (lambda (it) (plist-get it :continuation)) laid-out)
                      '(nil nil nil nil))))))
 
 (ert-deftest bluesky-arrange-post-tree-keeps-header-after-quoted-self-thread ()
@@ -1681,12 +1682,16 @@
               (bluesky-test--reply-post-view "at://ada/2" "at://ada/1" "at://ada/1" ada)
               "at://ada/1"))
          (bluesky-combine-self-threads t)
-         (arranged (bluesky--arrange-post-tree (list p1 p2))))
+         (arranged (bluesky--arrange-post-tree (list p1 p2)))
+         (laid-out (bluesky-ui--layout-post-items
+                    (seq-filter (lambda (it) (plist-get it :render))
+                                (bluesky--flatten-feed-posts arranged)))))
     ;; Stays unindented at visual depth 0 while keeping logical depth 1,
     ;; and keeps its author header since p1 ends with another author's quote.
     (should (equal (mapcar #'bluesky--feed-post-depth arranged) '(0 1)))
-    (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged) '(0 0)))
-    (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+    (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
+                   '(0 0)))
+    (should (equal (mapcar (lambda (it) (plist-get it :continuation)) laid-out)
                    '(nil nil)))))
 
 (ert-deftest bluesky-arrange-post-tree-requires-direct-reply-to-combine ()
@@ -1699,13 +1704,16 @@
                "at://ada/2" "at://ada/1" "at://bob/missing" ada)
               "at://ada/1"))
          (bluesky-combine-self-threads t)
-         (arranged (bluesky--arrange-post-tree (list p1 p2))))
+         (arranged (bluesky--arrange-post-tree (list p1 p2)))
+         (laid-out (bluesky-ui--layout-post-items
+                    (bluesky--flatten-feed-posts arranged))))
     ;; Context hint still places p2 under p1, but it is NOT combined.
     (should (equal (mapcar #'bluesky--post-uri arranged)
                    '("at://ada/1" "at://ada/2")))
     (should (equal (mapcar #'bluesky--feed-post-depth arranged) '(0 1)))
-    (should (equal (mapcar #'bluesky--feed-post-visual-depth arranged) '(0 1)))
-    (should (equal (mapcar #'bluesky-model-post-continuation-p arranged)
+    (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
+                   '(0 1)))
+    (should (equal (mapcar (lambda (it) (plist-get it :continuation)) laid-out)
                    '(nil nil)))))
 
 (ert-deftest bluesky-fold-and-navigation-preserve-ancestry-for-self-replies ()
@@ -1737,10 +1745,11 @@
       (let* ((id-a1 (plist-get (nth 0 items) :id))
              (id-a2 (plist-get (nth 1 items) :id))
              (id-c1 (plist-get (nth 2 items) :id))
-             (id-b1 (plist-get (nth 3 items) :id)))
+             (id-b1 (plist-get (nth 3 items) :id))
+             (laid-out (bluesky-ui--layout-post-items items)))
         (should (equal (mapcar (lambda (it) (plist-get it :depth)) items)
                        '(0 1 2 1)))
-        (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) items)
+        (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
                        '(0 0 1 1)))
         (with-temp-buffer
           (bluesky-mode)

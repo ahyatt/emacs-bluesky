@@ -567,27 +567,167 @@
     (should (string-match-p "Reposted by Ada Lovelace\nAuthor" rendered))))
 
 (ert-deftest bluesky-ui-post-continuation-omits-separator-and-author-header ()
-  (let* ((post (bluesky-model-post-with-continuation
-                (bluesky-ui-test--post "at://did/post/2" "part two")
-                t))
+  (let* ((post (bluesky-ui-test--post "at://did/post/2" "part two"))
          (rendered (bluesky-ui-test--render-string
-                    (bluesky-ui-post nil post "item-2"))))
+                    (bluesky-ui-post nil post "item-2" 0 nil t))))
     (should (string-match-p "part two" rendered))
     (should-not (string-match-p "Author" rendered))
     (should-not (string-match-p "───\\|---" rendered))))
 
 (ert-deftest bluesky-ui-post-continuation-preserves-repost-header ()
-  (let* ((post (bluesky-model-post-with-continuation
-                (append (bluesky-ui-test--post "at://did/post/2" "part two")
-                        (list :bluesky-repost-by
-                              (list :displayName "Ada Lovelace"
-                                    :handle "ada.dev")))
-                t))
+  (let* ((post (append (bluesky-ui-test--post "at://did/post/2" "part two")
+                       (list :bluesky-repost-by
+                             (list :displayName "Ada Lovelace"
+                                   :handle "ada.dev"))))
          (rendered (bluesky-ui-test--render-string
-                    (bluesky-ui-post nil post "item-2"))))
+                    (bluesky-ui-post nil post "item-2" 0 nil t))))
     (should (string-match-p "Reposted by Ada Lovelace" rendered))
     (should (string-match-p "part two" rendered))
     (should-not (string-match-p "Author" rendered))))
+
+(ert-deftest bluesky-ui-post-list-computes-self-thread-layout ()
+  (let* ((ada (list :did "did:plc:ada" :handle "ada.dev" :displayName "Ada"))
+         (bob (list :did "did:plc:bob" :handle "bob.dev" :displayName "Bob"))
+         (a1 (list :uri "at://ada/1" :cid "c1" :author ada
+                   :record (list :text "part one" :createdAt "2026-05-20T00:00:00Z")))
+         (a2 (list :uri "at://ada/2" :cid "c2" :author ada
+                   :record (list :text "part two" :createdAt "2026-05-20T00:01:00Z")))
+         (a2b (list :uri "at://ada/2b" :cid "c2b" :author ada
+                    :record (list :text "branch" :createdAt "2026-05-20T00:02:00Z")))
+         (b1 (list :uri "at://bob/1" :cid "cb1" :author bob
+                   :record (list :text "other reply" :createdAt "2026-05-20T00:03:00Z")))
+         (items (list (list :id "a1" :post a1 :depth 0 :render t)
+                      (list :id "a2" :post a2 :depth 1 :render t
+                            :reply-to-uri "at://ada/1")
+                      (list :id "b1" :post b1 :depth 1 :render t
+                            :reply-to-uri "at://ada/1")
+                      (list :id "a2b" :post a2b :depth 1 :render t
+                            :reply-to-uri "at://ada/1"))))
+    (let* ((bluesky-combine-self-threads t)
+           (laid-out (bluesky-ui--layout-post-items items)))
+      (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
+                     '(0 0 1 1)))
+      (should (equal (mapcar (lambda (it) (plist-get it :continuation)) laid-out)
+                     '(nil t nil nil)))
+      ;; Non-rendered quote items are ignored by bluesky-ui-post-list, and
+      ;; part two omits the repeated "Ada" header.
+      (let ((rendered (bluesky-ui-test--render-string
+                       (bluesky-ui-post-list
+                        nil
+                        (cons (list :id "q-hidden" :post b1 :depth 1 :render nil)
+                              (list (nth 0 items) (nth 1 items)))))))
+        (should (string-match-p "part one" rendered))
+        (should (string-match-p "part two" rendered))
+        (should-not (string-match-p "other reply" rendered))
+        (should (= (cl-count-if (lambda (line) (string-match-p "^Ada" line))
+                                (split-string rendered "\n"))
+                   1))))
+    ;; Depth-0 ancestor chains (as in thread view) also combine when linked.
+    (let* ((bluesky-combine-self-threads t)
+           (ancestors (list (list :id "a1" :post a1 :depth 0 :render t)
+                            (list :id "a2" :post a2 :depth 0 :render t
+                                  :reply-to-uri "at://ada/1")))
+           (laid-out (bluesky-ui--layout-post-items ancestors)))
+      (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
+                     '(0 0)))
+      (should (equal (mapcar (lambda (it) (plist-get it :continuation)) laid-out)
+                     '(nil t))))
+    ;; Disabling bluesky-combine-self-threads preserves logical indentation.
+    (let* ((bluesky-combine-self-threads nil)
+           (laid-out (bluesky-ui--layout-post-items items)))
+      (should (equal (mapcar (lambda (it) (plist-get it :visual-depth)) laid-out)
+                     '(0 1 1 1)))
+      (should (equal (mapcar (lambda (it) (plist-get it :continuation)) laid-out)
+                     '(nil nil nil nil))))))
+
+(ert-deftest bluesky-ui-notification-list-renders-items ()
+  (let* ((post (bluesky-ui-test--post "at://did/post/1" "subject text"))
+         (notif-with-post
+          (list :uri "at://did/notif/1"
+                :author (list :handle "ada.dev" :displayName "Ada")
+                :reason "like"
+                :indexedAt "2026-05-20T00:00:00Z"
+                :isRead t))
+         (notif-plain
+          (list :uri "at://did/notif/2"
+                :author (list :handle "bob.dev" :displayName "Bob")
+                :reason "follow"
+                :indexedAt "2026-05-20T00:01:00Z"
+                :isRead :json-false))
+         (items (list (list :id "n1" :notification notif-with-post
+                            :post post :render t)
+                      (list :id "n2" :notification notif-plain :render t)))
+         (rendered (bluesky-ui-test--render-string
+                    (bluesky-ui-notification-list nil items))))
+    (should (string-match-p "Ada @ada\\.dev liked your post" rendered))
+    (should (string-match-p "subject text" rendered))
+    (should (string-match-p "Bob @bob\\.dev followed you" rendered))))
+
+(ert-deftest bluesky-ui-update-post-stats-patches-in-place ()
+  (let* ((post (append (bluesky-ui-test--post "at://did/post/1" "hello")
+                       (list :replyCount 0 :repostCount 0 :quoteCount 0
+                             :likeCount 5 :viewer nil)))
+         (updated (let ((copy (copy-sequence post)))
+                    (setq copy (plist-put copy :likeCount 6))
+                    (plist-put copy :viewer (list :like "at://did/like/1")))))
+    (with-temp-buffer
+      (vui-render (bluesky-ui-post nil post "item-1" 0 t) (current-buffer))
+      (let* ((bounds (bluesky-ui--stats-bounds "item-1"))
+             (ov (make-overlay (caar bounds) (cdar bounds))))
+        (should (= (length bounds) 1))
+        (should (bluesky-ui-update-post-stats "item-1" updated))
+        (should (string-match-p "6 likes" (buffer-string)))
+        (should (string-match-p "liked" (buffer-string)))
+        (should-not (string-match-p "5 likes" (buffer-string)))
+        ;; Overlay stays attached across the replaced stats span, and the
+        ;; active viewer label receives the active stats face.
+        (goto-char (point-min))
+        (should (search-forward "liked" nil t))
+        (should (eq (get-text-property (match-beginning 0) 'face)
+                    'bluesky-post-stats-active))
+        (should (equal (get-text-property (match-beginning 0)
+                                          'bluesky-stats-item-id)
+                       "item-1"))
+        (should (>= (overlay-end ov) (match-end 0)))))
+    ;; Passing nil as item-id must be rejected without touching untagged text.
+    (with-temp-buffer
+      (vui-render (vui-vstack
+                   (vui-text "Timeline heading" :face 'bluesky-heading)
+                   (bluesky-ui-post nil post "item-1" 0 t))
+                  (current-buffer))
+      (let ((before (buffer-string)))
+        (should-not (bluesky-ui-update-post-stats nil updated))
+        (should (equal (buffer-string) before))))
+    ;; Quoted post stats update independently and preserve the merged
+    ;; bluesky-quote base face on graphic displays.
+    (cl-letf (((symbol-function 'bluesky-ui--graphic-p) (lambda () t)))
+      (let* ((quote-rec
+              (list :$type "app.bsky.embed.record#viewRecord"
+                    :uri "at://did/quote/1" :cid "cid-q1"
+                    :author (list :did "did:plc:q" :handle "q.test"
+                                  :displayName "Quoted")
+                    :value (list :text "quoted" :createdAt "2026-05-20T00:00:00Z")
+                    :replyCount 0 :repostCount 0 :quoteCount 0 :likeCount 1))
+             (parent (append post
+                             (list :embed (list :$type "app.bsky.embed.record#view"
+                                                :record quote-rec))))
+             (quote-post (bluesky-model-record-view-as-post quote-rec))
+             (quote-id (bluesky-model-quoted-post-item-id "parent-1" quote-post))
+             (updated-quote (let ((copy (copy-sequence quote-post)))
+                              (setq copy (plist-put copy :likeCount 2))
+                              (plist-put copy :viewer
+                                         (list :like "at://did/like/q")))))
+        (with-temp-buffer
+          (vui-render (bluesky-ui-post nil parent "parent-1" 0 t) (current-buffer))
+          (should (bluesky-ui-update-post-stats quote-id updated-quote))
+          (let ((text (buffer-string)))
+            (should (string-match-p "5 likes" text))
+            (should (string-match-p "2 likes" text))
+            (should-not (string-match-p "1 like" text)))
+          (goto-char (point-min))
+          (should (search-forward "liked" nil t))
+          (should (equal (get-text-property (match-beginning 0) 'face)
+                         '(bluesky-post-stats-active bluesky-quote))))))))
 
 (ert-deftest bluesky-ui-external-renders-domain-and-card-prefix ()
   (with-temp-buffer
