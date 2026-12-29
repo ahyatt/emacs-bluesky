@@ -666,20 +666,19 @@
 (ert-deftest bluesky-ui-update-post-stats-patches-in-place ()
   (let* ((post (append (bluesky-ui-test--post "at://did/post/1" "hello")
                        (list :replyCount 0 :repostCount 0 :quoteCount 0
-                             :likeCount 2 :viewer nil)))
-         (updated (append (bluesky-ui-test--post "at://did/post/1" "hello")
-                          (list :replyCount 0 :repostCount 0 :quoteCount 0
-                                :likeCount 3
-                                :viewer (list :like "at://did/like/1")))))
+                             :likeCount 5 :viewer nil)))
+         (updated (let ((copy (copy-sequence post)))
+                    (setq copy (plist-put copy :likeCount 6))
+                    (plist-put copy :viewer (list :like "at://did/like/1")))))
     (with-temp-buffer
       (vui-render (bluesky-ui-post nil post "item-1" 0 t) (current-buffer))
       (let* ((bounds (bluesky-ui--stats-bounds "item-1"))
              (ov (make-overlay (caar bounds) (cdar bounds))))
         (should (= (length bounds) 1))
         (should (bluesky-ui-update-post-stats "item-1" updated))
-        (should (string-match-p "3 likes" (buffer-string)))
+        (should (string-match-p "6 likes" (buffer-string)))
         (should (string-match-p "liked" (buffer-string)))
-        (should-not (string-match-p "2 likes" (buffer-string)))
+        (should-not (string-match-p "5 likes" (buffer-string)))
         ;; Overlay stays attached across the replaced stats span, and the
         ;; active viewer label receives the active stats face.
         (goto-char (point-min))
@@ -690,8 +689,17 @@
                                           'bluesky-stats-item-id)
                        "item-1"))
         (should (>= (overlay-end ov) (match-end 0)))))
-    ;; Quoted post stats preserve the merged bluesky-quote base face on graphic
-    ;; displays after an in-place update.
+    ;; Passing nil as item-id must be rejected without touching untagged text.
+    (with-temp-buffer
+      (vui-render (vui-vstack
+                   (vui-text "Timeline heading" :face 'bluesky-heading)
+                   (bluesky-ui-post nil post "item-1" 0 t))
+                  (current-buffer))
+      (let ((before (buffer-string)))
+        (should-not (bluesky-ui-update-post-stats nil updated))
+        (should (equal (buffer-string) before))))
+    ;; Quoted post stats update independently and preserve the merged
+    ;; bluesky-quote base face on graphic displays.
     (cl-letf (((symbol-function 'bluesky-ui--graphic-p) (lambda () t)))
       (let* ((quote-rec
               (list :$type "app.bsky.embed.record#viewRecord"
@@ -705,12 +713,17 @@
                                                 :record quote-rec))))
              (quote-post (bluesky-model-record-view-as-post quote-rec))
              (quote-id (bluesky-model-quoted-post-item-id "parent-1" quote-post))
-             (updated-quote (append quote-post
-                                    (list :likeCount 2
-                                          :viewer (list :like "at://did/like/q")))))
+             (updated-quote (let ((copy (copy-sequence quote-post)))
+                              (setq copy (plist-put copy :likeCount 2))
+                              (plist-put copy :viewer
+                                         (list :like "at://did/like/q")))))
         (with-temp-buffer
           (vui-render (bluesky-ui-post nil parent "parent-1" 0 t) (current-buffer))
           (should (bluesky-ui-update-post-stats quote-id updated-quote))
+          (let ((text (buffer-string)))
+            (should (string-match-p "5 likes" text))
+            (should (string-match-p "2 likes" text))
+            (should-not (string-match-p "1 like" text)))
           (goto-char (point-min))
           (should (search-forward "liked" nil t))
           (should (equal (get-text-property (match-beginning 0) 'face)

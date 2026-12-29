@@ -905,16 +905,17 @@ AUTHOR-DID is the DID of the post author."
 
 (defun bluesky-ui--stats-bounds (item-id)
   "Return rendered stats (START . END) spans for ITEM-ID in reverse order."
-  (let ((pos (point-min))
-        ranges)
-    (while (< pos (point-max))
-      (let ((next (or (next-single-property-change
-                       pos 'bluesky-stats-item-id nil (point-max))
-                      (point-max))))
-        (when (equal (get-text-property pos 'bluesky-stats-item-id) item-id)
-          (push (cons pos next) ranges))
-        (setq pos next)))
-    ranges))
+  (when item-id
+    (let ((pos (point-min))
+          ranges)
+      (while (< pos (point-max))
+        (let ((next (or (next-single-property-change
+                         pos 'bluesky-stats-item-id nil (point-max))
+                        (point-max))))
+          (when (equal (get-text-property pos 'bluesky-stats-item-id) item-id)
+            (push (cons pos next) ranges))
+          (setq pos next)))
+      ranges)))
 
 (defun bluesky-ui--format-stats-string (post props)
   "Return a propertized stats string for POST preserving context PROPS."
@@ -1274,7 +1275,6 @@ Returns a list of layout plists containing `:id', `:post', `:depth',
                      reply-to-uri
                      (if parent
                          (and (eq prev-entry parent)
-                              (not (plist-get parent :combined-self))
                               (equal reply-to-uri
                                      (plist-get (plist-get parent :post) :uri))
                               (bluesky-model-same-author-p
@@ -1299,10 +1299,7 @@ Returns a list of layout plists containing `:id', `:post', `:depth',
                             :post post
                             :depth depth
                             :visual-depth visual-depth
-                            :continuation continuation
-                            :combined-self nil)))
-          (when (and can-combine parent)
-            (plist-put parent :combined-self t))
+                            :continuation continuation)))
           (push entry ancestors)
           (setq prev-entry entry)
           (push entry result))))))
